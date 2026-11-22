@@ -254,7 +254,7 @@ class NohnAgent:
     # 与世界观【元素生存法则】一致：元素是固有属性，特性是额外的稀有能力，两者分离。
     element:Optional[str]=None; element_note:Optional[str]=None
     affinity:Optional[str]=None; affinity_text:Optional[str]=None
-    # NPC 职阶（第二批）：普通职阶只从凡阶 35 池抽签（voc.draw_common_vocation），消费 world._rng；
+    # NPC 职阶（第二批）：普通职阶只从「普通」稀有度 35 池抽签（voc.draw_common_vocation），消费 world._rng；
     # hp/寿数：寿数 70±10 年确定到点必死（_check_deaths 无概率分支）；hp 供吸血/补充机制（相邻≤2 格）。
     vocation:Optional[str]=None; vocation_tier:int=0
     vocation_effects:Dict[str,float]=field(default_factory=dict)
@@ -547,7 +547,7 @@ class PlayerAgent:
         self.fx=float(pos.x) if pos else float(world_size//2)
         self.fy=float(pos.y) if pos else float(world_size//2)
         self.vx=0.0; self.vy=0.0
-        self.speed=1.0   # 一倍速=1格/tick，与 NPC（_move_toward 每 tick 1 格）一致；旧值 0.3 为慢速档
+        self.speed=4.0   # 玩家步长基线：4 格/tick（1 tick=1 秒 → 4 格/秒手感；NPC 仍 1 格/tick）
         self.wealth=200.0
         self.energy=100.0
         self.mana=100.0                     # 魔力池：魔法轨技能消耗，rest 回复
@@ -556,6 +556,7 @@ class PlayerAgent:
         self.owned_buildings=[]
         self.action_mode="observe"
         self.facing=0
+        self.gender="male"   # 玩家性别（男/女），仅用于界面立绘选择；不入 to_dict()，故不影响 state_hash
         self.violations=0
         # —— 居民化（无主角）+ 登录抽签（世界观·职阶与魔力特性）——
         self.age=18                        # 成年居民降生，随世界年份增长
@@ -565,9 +566,9 @@ class PlayerAgent:
         # 权威来源：世界观【元素生存法则】。字段与 affinity 严格分离。
         self.element=None; self.element_note=None
         self.affinity=None                 # 魔力特性：稀有觉醒（demo/vocations.py，不分级）
-        self.magic_rank=1; self.magic_xp=0.0    # 主轨=魔核强度（法师：冥想蕴养魔核；剑士：淬体入主轨）1-10
-        self.sword_rank=1; self.sword_xp=0.0    # 魔力环=剑士位阶（剑士路线专属：呼吸法用魔力蕴养心脏）
-        self.body_xp=0.0                        # 体能条（锁定：唯一来源=炼化精血，经「淬体」转入主轨）
+        self.magic_rank=1; self.magic_xp=0.0    # 魔核强度线（三线并行之一：冥想蕴养魔核）1-10
+        self.sword_rank=1; self.sword_xp=0.0    # 魔力环线（三线并行之一：呼吸法用魔力蕴养心脏）1-10
+        self.body_rank=1; self.body_xp=0.0      # 体能线（三线并行之一：唯一来源=炼化精血）1-10
         self.hp=100.0                           # 生命值：寿命透支逐 tick 扣减，归零即死（hp_overdraw）
         self.route="magic"                      # 开局修炼路线：magic=法师 / sword=剑士
         self.alive=True                         # 玩家存活位（死亡唯一入口 _kill_player）
@@ -599,7 +600,7 @@ class PlayerAgent:
                     self.mana=min(self.mana_max(),self.mana
                         +10*(1.25 if self.route=="magic" else 1.0)*(1.0+_e.get("gather_bonus",0.0)))
                 self.energy=max(0.0,self.energy-2*(1.0-_e.get("energy_cost",0.0)))   # 风/巡夜：省力
-                # 采集不再产 XP（用户口径：体能唯一来源=炼化精血；主轨来源=冥想/淬体）
+                # 采集不再产 XP（用户口径：体能唯一来源=炼化精血；魔核线来源=冥想）
                 return r["type"],g
         return None,0
     def build(self, world, btype="house"):
@@ -643,7 +644,7 @@ class PlayerAgent:
         if self.inventory[_mat]<=0: del self.inventory[_mat]
         self.energy=max(0.0,self.energy-5)
         self.needs["self_actualization"]=min(100.0,self.needs["self_actualization"]+8)
-        # 创作不再产 XP（用户口径：主轨来源=冥想/淬体；体能来源=精血炼化）
+        # 创作不再产 XP（用户口径：魔核线来源=冥想；体能来源=精血炼化）
         _aid=None; _chash=None
         if getattr(world,"assets",None) is not None:
             _aid,_chash=world.assets.register("work",self.pid,
@@ -654,16 +655,16 @@ class PlayerAgent:
         world.event_log.append(_ev); world._record_event(_ev)
         return _aid,_chash
 
-    # ---- 战斗 v1：切磋结算（剑法/魔法双轨；体阶/法阶驱动；零 RNG）----
-    # 世界观锚点：技能分魔法/剑法两族（体阶与法阶分隔，法剑并行）；
+    # ---- 战斗 v1：切磋结算（剑法/魔法双轨；各线阶位驱动；零 RNG）----
+    # 世界观锚点：技能分魔法/剑法两族（魔力环阶与魔核阶分守其线，三线并行）；
     # 直接操控元素力者极罕（「元素」魔力特性 ≈0.36% 抽中，bug 级），
     # 不入公共技能表；禀赋元素仅作法术风味调制（+5%）。
     def skill_loadout(self):
-        """技能表（路线不再限制技能·用户口径 2026-11-17）：剑法与魔法均由主轨位阶解锁
-        （剑法耗精力，魔法耗魔力）；威力并入职阶效果（sword_power/spell_power）。"""
+        """技能表（三线并行·用户口径 2026-11-18）：剑法由魔力环阶位解锁，
+        魔法由魔核强度阶位解锁（剑法耗精力，魔法耗魔力）；威力并入职阶效果（sword_power/spell_power）。"""
         _e=self.vocation_effects
         out={}
-        sword=voc.current_skill(self.magic_rank,voc.SWORD_ARTS)
+        sword=voc.current_skill(self.sword_rank,voc.SWORD_ARTS)
         spell=voc.current_skill(self.magic_rank,voc.MAGIC_SPELLS)
         if sword:
             out["sword"]={"name":sword["name"],"track":"sword",
@@ -671,7 +672,9 @@ class PlayerAgent:
                 "cost":sword["cost"],"cost_type":"energy"}
         if spell:
             out["spell"]={"name":spell["name"],"track":"magic",
-                "power":spell["power"]*(1.0+_e.get("spell_power",0.0)+0.05),
+                "power":spell["power"]*(1.0+_e.get("spell_power",0.0)
+                                         +(0.05 if self.element else 0.0)
+                                         +_e.get("affinity_bonus",0.0)),
                 "cost":spell["cost"],"cost_type":"magic","element":self.element}
         return out
     def best_skill(self):
@@ -683,8 +686,9 @@ class PlayerAgent:
     def rest(self):
         _bd=self.vocation_effects.get("blood_drain",0.0)   # 吸血：以血补元
         _mf=1.25 if self.route=="magic" else 1.0           # 法师路线：魔力池回复 +25%
-        self.energy=min(100,self.energy+10*(1.0+self.vocation_effects.get("rest_bonus",0.0)+_bd))
-        self.mana=min(self.mana_max(),self.mana+30*_mf*(1.0+self.vocation_effects.get("rest_bonus",0.0)))
+        _cl=1.0+self.vocation_effects.get("cleanse_bonus",0.0)   # 净化加成（光辉等）：回复更快
+        self.energy=min(100,self.energy+10*_cl*(1.0+self.vocation_effects.get("rest_bonus",0.0)+_bd))
+        self.mana=min(self.mana_max(),self.mana+30*_mf*_cl*(1.0+self.vocation_effects.get("rest_bonus",0.0)))
         self.needs["safety"]=min(100,self.needs["safety"]+3+2*_bd)
     def tick(self, world):
         if not getattr(self,"alive",True): return   # 已死亡（hp_overdraw/hp_drained）：停止一切行为
@@ -700,25 +704,23 @@ class PlayerAgent:
         self.mana=min(self.mana_max(),self.mana+world._event_add("mana_regen",0.0))  # 裂变余波
         self.needs["belonging"]=min(100,self.needs["belonging"]
                                     +world._event_add("belonging_gain",0.0))       # 丰收节
-        self._cultivate_step()   # 修炼推进：冥想（法师·蕴养魔核）/ 呼吸法（剑士·蕴养心脏）
+        self._cultivate_step()   # 修炼推进：冥想（蕴养魔核）/ 呼吸法（蕴养心脏），三线并行
     # ---- 修炼体系（用户口径 2026-11-17）----
-    # 法师·冥想法：吸收大气中的魔力蕴养魔核 → 涨魔核强度（=主轨阶位），同时回魔；
+    # 法师·冥想法：吸收大气中的魔力蕴养魔核 → 涨魔核强度（魔核线阶位），同时回魔；
     #   只占时间（若干 tick，不能边走边冥想），不耗精力与魔力。
-    # 剑士·呼吸法：用魔力蕴养心脏 → 涨魔力环（=剑士位阶），每 tick 消耗魔力。
-    # 剑士·精血炼化：炼化吸收魔兽精血/龙血改造体质 → 体能条 → 淬体 → 主轨。
+    # 剑士·呼吸法：用魔力蕴养心脏 → 涨魔力环（魔力环线阶位），每 tick 消耗魔力。
+    # 剑士·精血炼化：炼化吸收魔兽精血/龙血改造体质 → 体能线升阶。
     MEDITATE_TICKS=10; BREATHE_TICKS=10
     MEDITATE_XP=8.0; MEDITATE_MANA=8.0     # 每 tick 魔核成长 / 回魔
     BREATHE_XP=8.0; BREATHE_MANA_COST=10.0 # 每 tick 魔力环成长 / 耗魔
     BEAST_BLOOD_XP=30.0; DRAGON_BLOOD_XP=120.0
 
     def mana_max(self):
-        """魔力池上限（用户口径）：100+20×(主轨阶位-1)，升阶即时回满。"""
+        """魔力池上限（用户口径 2026-11-18）：100+20×(魔核强度阶位-1)，升阶即时回满。"""
         return 100.0+20.0*(self.magic_rank-1)
 
-    UNLOCK_RANK=2      # 第二条成长线的解锁位阶（门槛不高：主轨 2 阶即可并行三线）
-
     def apply_route(self,route):
-        """应用修炼路线（开局选定）：起手侧重 + 该路线主攻成长线起手可用。"""
+        """应用修炼路线（开局选定）：仅起手侧重加成，三线开局全开（用户口径 2026-11-18）。"""
         if route not in ("magic","sword"): return False
         self.route=route
         if route=="sword":
@@ -727,33 +729,21 @@ class PlayerAgent:
             self.magic_xp+=10.0                        # 法师：魔核起步
         return True
 
-    def can_meditate(self):
-        """冥想（魔核线）：法师起手即用；剑士需主轨 UNLOCK_RANK 阶解锁（后期可并行）。"""
-        return self.route=="magic" or self.magic_rank>=self.UNLOCK_RANK
-
-    def can_breathe(self):
-        """呼吸法（魔力环线）：剑士起手即用；法师需主轨 UNLOCK_RANK 阶解锁。"""
-        return self.route=="sword" or self.magic_rank>=self.UNLOCK_RANK
-
-    def can_refine(self):
-        """炼化精血（体能线）：两路线皆可（体质改造人人可为）。"""
-        return True
-
     def start_meditate(self):
-        """开始冥想：占 MEDITATE_TICKS 个 tick，期间不可移动（未解锁则 False）。"""
-        if not self.can_meditate() or self.meditate_left>0: return False
+        """开始冥想：占 MEDITATE_TICKS 个 tick，期间不可移动。"""
+        if self.meditate_left>0: return False
         self.meditate_left=self.MEDITATE_TICKS
         return True
 
     def start_breathe(self):
-        """开始呼吸法：占 BREATHE_TICKS 个 tick，每 tick 耗魔力（未解锁则 False）。"""
-        if not self.can_breathe() or self.breathe_left>0: return False
+        """开始呼吸法：占 BREATHE_TICKS 个 tick，每 tick 耗魔力。"""
+        if self.breathe_left>0: return False
         if self.mana<self.BREATHE_MANA_COST: return False
         self.breathe_left=self.BREATHE_TICKS
         return True
 
     def _cultivate_step(self):
-        """每 tick 推进修炼：冥想→魔核强度（主轨）+回魔；呼吸法→魔力环（剑士位阶）+耗魔。"""
+        """每 tick 推进修炼：冥想→魔核强度（升阶回魔）+回魔；呼吸法→魔力环（升阶）+耗魔。"""
         if self.meditate_left>0:
             _b=1.0+self._vocal("magic")
             self.magic_xp+=self.MEDITATE_XP*_b
@@ -772,9 +762,8 @@ class PlayerAgent:
             self.breathe_left-=1
 
     def refine(self):
-        """精血炼化（体质唯一来源·用户口径）：炼化吸收魔兽精血/龙血改造体质。
-        魔兽精血 +30 体能；龙血（强大生物级）+120 体能。体能经「淬体」转入主轨。"""
-        if not self.can_refine(): return None,0.0
+        """精血炼化（体能线唯一来源·用户口径）：炼化吸收魔兽精血/龙血改造体质，
+        体能 XP 达标自动升 body_rank（三线并行制）。魔兽精血 +30；龙血 +120。"""
         if self.inventory.get("beast_blood",0)>0:
             self.inventory["beast_blood"]-=1
             if self.inventory["beast_blood"]<=0: self.inventory.pop("beast_blood")
@@ -794,8 +783,9 @@ class PlayerAgent:
             "action_mode":self.action_mode,"age":self.age,
             "vocation":self.vocation,"affinity":self.affinity,
             "element":self.element,
-            "magic_rank":self.magic_rank,"sword_rank":self.sword_rank,
-            "route":self.route,"hp":round(self.hp,1),"body_xp":round(self.body_xp,1),
+            "magic_rank":self.magic_rank,"sword_rank":self.sword_rank,"body_rank":self.body_rank,
+            "route":self.route,"hp":round(self.hp,1),
+            "magic_xp":round(self.magic_xp,1),"body_xp":round(self.body_xp,1),
             "sword_xp":round(self.sword_xp,1)}
 
     # ---- 居民化：与其他居民同一套经济节拍（同领 UBI、同缴税）----
@@ -809,8 +799,9 @@ class PlayerAgent:
     # 世界观：职阶降生即知；魔力特性十分之一概率觉醒。
     MAGIC_TITLES={1:"学徒",2:"术士",3:"术士",4:"术师",5:"术师",6:"术师",7:"贤者",8:"圣者",9:"魔法帝",10:"半神"}
     SWORD_TITLES={1:"剑士",2:"剑士",3:"剑士",4:"剑士",5:"剑士",6:"大师",7:"剑尊",8:"剑圣",9:"剑帝",10:"半神"}
+    BODY_TITLES={1:"凡躯",2:"壮士",3:"劲士",4:"武者",5:"武师",6:"宗师",7:"大宗师",8:"金刚",9:"不灭",10:"半神"}
     RANK_XP=[0,40,120,240,400,600,1200,2400,4800,9600]  # 达成 n 阶所需累计经验（1-10，第二批：7 阶起累计翻倍）
-    # 寿命倒计时（第二批）：主轨阶位 → 自然寿限（年）。9/10 阶同取 100000（原表「8-10 阶 10000 / 9 阶+100000」重叠，
+    # 寿命倒计时（第二批）：阶位 → 自然寿限（年），随三线最高阶位抬升。9/10 阶同取 100000（原表「8-10 阶 10000 / 9 阶+100000」重叠，
     # 按「9 阶起 10 万」口径实现；阶位突破即时抬升寿限，已透支 HP 不回填，但停止透支扣血）。
     LIFESPAN_BY_RANK={1:100,2:100,3:100,4:100,5:100,6:100,7:1000,8:10000,9:100000,10:100000}
 
@@ -822,6 +813,9 @@ class PlayerAgent:
         e=voc.draw_vocation(rng)
         self.vocation=e["name"]; self.vocation_tier=e["tier"]
         self.vocation_effects=dict(e["effects"])
+        _el=e.get("element")               # 职阶也可携带元素亲和（如光辉=光系）
+        if _el:
+            self.element=_el; self.element_note=voc.ELEMENT_NOTES.get(_el)
         aff=voc.draw_affinity(rng)
         if aff is not None:
             self.affinity=aff["name"]; self.affinity_tier=aff["tier"]
@@ -831,7 +825,7 @@ class PlayerAgent:
                 self.element=_el; self.element_note=voc.ELEMENT_NOTES.get(_el)
             for _k,_v in aff["effects"].items():      # 特性效果并入同一张加成表
                 self.vocation_effects[_k]=self.vocation_effects.get(_k,0.0)+_v
-        self.speed=1.0*(1.0+self.vocation_effects.get("speed_bonus",0.0))   # 一倍速基准；雷/风：移速加成
+        self.speed=4.0*(1.0+self.vocation_effects.get("speed_bonus",0.0))   # 4 格/tick 基线；雷/风：移速加成
 
     def _vocal(self,kind):
         """职阶加成汇总（勇者全属性 all、成长速度 growth 叠加到每条）。"""
@@ -839,9 +833,9 @@ class PlayerAgent:
         return e.get(kind,0.0)+e.get("all",0.0)+e.get("growth",0.0)
 
     def gain_xp(self,kind,amount):
-        """成长轨（用户口径 2026-11-17）：magic/soul=主轨（魔核强度）；
-        sword=魔力环（剑士位阶，唯一来源=呼吸法）；body=体能条（锁定，
-        唯一来源=炼化精血，经「淬体」转入主轨）。"""
+        """三线并行（用户口径 2026-11-18）：magic=魔核强度线（升阶回满魔力）；
+        sword=魔力环线（唯一来源=呼吸法）；body=体能线（唯一来源=炼化精血）。
+        三线各自独立升阶（共用 RANK_XP 表），无主从。"""
         amount=max(0.0,amount)*(1.0+self._vocal(kind))   # 职阶+特性效果已并入同一张加成表
         if kind in ("magic","soul"):
             self.magic_xp+=amount
@@ -849,30 +843,21 @@ class PlayerAgent:
                 self.magic_rank+=1
                 self.mana=self.mana_max()      # 升阶回满（用户口径）
         elif kind=="body":
-            self.body_xp+=amount        # 锁定：体能条，只积攒待淬体（唯一来源=精血炼化）
+            self.body_xp+=amount               # 体能线：唯一来源=精血炼化
+            while self.body_rank<10 and self.body_xp>=self.RANK_XP[self.body_rank]:
+                self.body_rank+=1
         elif kind=="sword":
-            self.sword_xp+=amount        # 魔力环（剑士位阶）：唯一来源=呼吸法
+            self.sword_xp+=amount              # 魔力环线：唯一来源=呼吸法
             while self.sword_rank<10 and self.sword_xp>=self.RANK_XP[self.sword_rank]:
                 self.sword_rank+=1
 
-    def cuit(self):
-        """淬体（主动，第二批）：把锁定的体能条按 1:1 淬入主轨（受职阶 growth 加成）。
-        体能条为空返回 0；成功返回淬入的主轨 XP。"""
-        if self.body_xp<=0: return 0.0
-        _amt=self.body_xp
-        self.body_xp=0.0
-        self.magic_xp+=_amt*(1.0+self._vocal("magic"))
-        while self.magic_rank<10 and self.magic_xp>=self.RANK_XP[self.magic_rank]:
-            self.magic_rank+=1
-            self.mana=self.mana_max()      # 升阶回满
-        return _amt
-
     def rank_title(self):
-        """位阶称谓（单主轨）：唯一阶位=主轨 magic_rank；
-        前缀=八元素（固有）·魔力特性（不分级）·修炼路线。"""
-        t="%d阶%s"%(self.magic_rank,self.MAGIC_TITLES[self.magic_rank])
-        if self.route=="sword":
-            t+=" · 魔力环%d阶%s"%(self.sword_rank,self.SWORD_TITLES[self.sword_rank])
+        """位阶称谓（三线并列·用户口径 2026-11-18）：魔核强度/魔力环/体能各自阶位。
+        前缀=八元素（固有）·魔力特性（不分级）·修炼路线（仅起手侧重）。"""
+        t="魔核%d阶%s · 魔力环%d阶%s · 体能%d阶%s"%(
+            self.magic_rank,self.MAGIC_TITLES[self.magic_rank],
+            self.sword_rank,self.SWORD_TITLES[self.sword_rank],
+            self.body_rank,self.BODY_TITLES[self.body_rank])
         head=(self.element+"系") if self.element else ""
         if self.affinity:
             head=(head+"·"+self.affinity) if head else self.affinity
@@ -1121,7 +1106,7 @@ class NohnWorld:
             _el=voc.AFFINITY_ELEMENT.get(_aff["name"])   # 元素亲和随特性同得（用户口径）
             if _el:
                 a.element=_el; a.element_note=voc.ELEMENT_NOTES.get(_el)
-        # NPC 普通职阶（第二批）：凡阶 35 池（谋生职业），消费同一 world._rng 保持可复现。
+        # NPC 普通职阶（第二批）：普通稀有度 35 池（谋生职业），消费同一 world._rng 保持可复现。
         _nv=voc.draw_common_vocation(rng)
         a.vocation=_nv["name"]; a.vocation_tier=_nv["tier"]
         a.vocation_effects=dict(_nv["effects"])
@@ -1177,7 +1162,7 @@ class NohnWorld:
     # ---- 战斗 v1：切磋结算（世界层；玩家 GUI 与剧情层共用）----
     def resolve_duel(self, attacker, defender):
         """切磋单次攻防交换，零 RNG 确定性：
-        攻方 best_skill（剑法耗精力/魔法耗魔力，体/法阶解锁）→ 守方以体阶防御；
+        攻方 best_skill（剑法耗精力/魔法耗魔力，各线阶位解锁）→ 守方以对应线阶位防御；
         守方还手（NPC 无位阶默认一阶武技）→ 攻方也吃还击伤害；
         伤害落精力与小量生理——切磋无死亡，不触 _check_deaths；
         命中后吸血（blood_drain）按伤害比例回复；胜者得小额赏金（败者财富
@@ -1190,14 +1175,15 @@ class NohnWorld:
         else:
             if attacker.mana < sk["cost"]: return None
             attacker.mana-=sk["cost"]
-        def _def_rank(a):
-            r=getattr(a,"magic_rank",None)   # 单主轨（第二批）：玩家防御位阶取主轨
+        def _def_rank(a,track):
+            _attr="sword_rank" if track=="sword" else "magic_rank"
+            r=getattr(a,_attr,None)   # 三线并行（用户口径 2026-11-18）：防御位阶随攻方技能线
             if r: return r
             return 1+0.5*(getattr(a,"vocation_tier",0) or 0)   # 居民位阶派生：1+0.5×职阶档
         def _def_tier(a):
             return (getattr(a,"vocation_tier",0) or 0)
-        dmg=round(sk["power"]/(1.0+0.12*_def_rank(defender)))
-        counter=round((10.0+3.0*_def_tier(defender))/(1.0+0.12*_def_rank(attacker)))   # 居民按职阶档还手
+        dmg=round(sk["power"]/(1.0+0.12*_def_rank(defender,sk["track"])))
+        counter=round((10.0+3.0*_def_tier(defender))/(1.0+0.12*_def_rank(attacker,sk["track"])))   # 居民按职阶档还手
         _apply_hit(defender,dmg); _apply_hit(attacker,counter)
         healed=round(dmg*attacker.vocation_effects.get("blood_drain",0.0))
         if healed>0:
@@ -1556,9 +1542,10 @@ class NohnWorld:
         return ev
 
     def player_lifespan(self):
-        """玩家当前寿限（年）：随主轨阶位即时抬升（LIFESPAN_BY_RANK）。"""
+        """玩家当前寿限（年）：随三线最高阶位即时抬升（用户口径 2026-11-18，任一线登顶皆可得寿）。"""
         p=self.player
-        return p.LIFESPAN_BY_RANK.get(p.magic_rank,100) if p is not None else 100
+        if p is None: return 100
+        return p.LIFESPAN_BY_RANK.get(max(p.magic_rank,p.sword_rank,getattr(p,"body_rank",1)),100)
 
     def _kill_player(self,p,cause):
         """玩家死亡（唯一入口）：wealth 全额入国库（collect_fee 为转移非灭失，守恒不破）。"""
@@ -1659,7 +1646,7 @@ class NohnWorld:
         self.temporal_substrate.tick()   # 构成公理二：全局时钟随世界推进，不可回退
         self._reindex_static()   # 资源/建筑位置在 tick 内不变，每 tick 重建即精确
         # 年龄以「岁」计：每 ticks_per_year tick +1（第二批口径：1 年 = 1 真实秒）。
-        # NPC 寿数 70±10 到点必死；玩家寿限随主轨阶位抬升（透支扣血见 _npc_hp_tick）。
+        # NPC 寿数 70±10 到点必死；玩家寿限随三线最高阶位抬升（透支扣血见 _npc_hp_tick）。
         if self._tick%self.config.ticks_per_year==0:
             for a in alive: a.age+=1
             if self.player is not None: self.player.age+=1   # 居民化：玩家同样老去（寿命结算见 _npc_hp_tick）
@@ -1857,10 +1844,10 @@ def _replenish_era_population(world):
 #       同 seed 的世界状态哈希与旧版像素渲染完全一致（可验证）。
 # ============================================================
 import pygame
-WORLD_SIZE=60; CELL=28; STATS_H=240
-# 世界画布固定 1920×1920，1:1 像素绘制；窗口里按 zoom 缩放显示（滚轮缩放，默认自适应铺满视口）。
+WORLD_SIZE=120; CELL=28; STATS_H=240    # 120×120＝面积四倍；岛体 3360px 居中，四周留海仍 120px
+# 世界画布固定 3600×3600，1:1 像素绘制；窗口里按 zoom 缩放显示（滚轮缩放，默认自适应铺满视口）。
 # 岛体 WORLD_SIZE*CELL 居中内缩，四周留海（坎公骑冠剑式海岸）。
-WMAP_W=1920; WMAP_H=1920
+WMAP_W=3600; WMAP_H=3600
 PANEL_W=350                                     # 右侧面板宽度（上限；relayout 按窗口分档收窄）
 # 窗口布局：MAP_W/MAP_H 是窗口里地图视口的尺寸，每帧按真实窗口大小重算（relayout）
 WW=WMAP_W+PANEL_W; WH=WMAP_H+STATS_H
@@ -1888,6 +1875,7 @@ SETTINGS_PATH=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            ".world_data","settings.json")
 SETTINGS_DEFAULTS={"heat":True,"graph":True,"eventfx":True,"daynight":True,
                    "goals":True,"helpbar":True,"speed":1,
+                   "panel_open":False,          # 统计面板默认收起：点右上角星标展开
                    "fullscreen_start":False,"keybinds":{}}
 def load_settings():
     """读 demo/.world_data/settings.json；缺失/损坏回默认值。"""
@@ -1936,7 +1924,7 @@ def context_actions(player,world,radius=3.0):
 def _layout_sizes(ww,wh):
     """面板/底栏分档自适应：小窗口收窄定宽区，把像素还给地图视口。
     返回 (panel_w, stats_h)。下限保证面板最窄内容（chips/需求条）仍放得下。"""
-    pw=350 if ww>=1440 else (320 if ww>=1180 else (280 if ww>=980 else 240))
+    pw=310 if ww>=1440 else (285 if ww>=1180 else (255 if ww>=980 else 220))   # 窄面板（用户口径 2026-11-18）
     sh=240 if wh>=1080 else (210 if wh>=900 else (176 if wh>=760 else 148))
     return pw,sh
 
@@ -1999,6 +1987,31 @@ CJK_FONT_FILES=[r"C:\Windows\Fonts\msyh.ttc",r"C:\Windows\Fonts\msyhbd.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
     "/usr/share/fonts/truetype/arphic/uming.ttc"]
 
+# 展示字体（标题/大字）：华文楷体（书法感、艺术且清晰）优先，回退等线粗/雅黑粗——
+# 「艺术标题 + 无衬线正文」的层次（用户口径 2026-11-17：要艺术字体、看着舒服且明亮）。
+# 注：思源宋体显古板、思源黑体在本机渲染发虚、simsunb 缺字，均已弃用。
+CJK_FONT_DISPLAY=[r"C:\Windows\Fonts\STKAITI.TTF",
+                  r"C:\Windows\Fonts\Dengb.ttf",
+                  r"C:\Windows\Fonts\msyhbd.ttc",
+                  "/System/Library/Fonts/STKaiti.ttc",
+                  "/usr/share/fonts/truetype/arphic/ukai.ttc"]
+
+def load_cjk_font(size,bold=False,display=False):
+    """中文字体加载：display=True 走展示字体（标题），否则走正文字体（雅黑）。
+    找不到时回退系统字体。供开局三屏与 HUD 共用。"""
+    import os as _os
+    import pygame as _pg
+    _cands=(list(CJK_FONT_DISPLAY)+list(CJK_FONT_FILES)) if display else list(CJK_FONT_FILES)
+    for _p in _cands:
+        if _os.path.exists(_p):
+            try:
+                _f=_pg.font.Font(_p,size)
+                if bold: _f.set_bold(True)
+                return _f
+            except Exception: pass
+    try: return _pg.font.SysFont("microsoftyahei,simhei,notosanscjk,arial",size,bold=bold)
+    except Exception: return _pg.font.Font(None,size+2)
+
 STATE_LABELS={"idle":"空闲","working":"工作","socializing":"社交","resting":"休息",
     "trading":"交易","learning":"学习","creating":"创造"}
 RES_LABELS={"food":"食物","water":"水","wood":"木材","stone":"石料",
@@ -2056,6 +2069,36 @@ def _load_asset(name):
         return pygame.image.load(os.path.join(ASSET_DIR,name+".png")).convert_alpha()
     except Exception:
         return None
+
+_PLAYER_PORTRAITS={}   # gender -> 立绘原图 Surface（不 convert：跨 display 模式更安全）
+_PLAYER_THUMBS={}      # (gender,w,h) -> 等比缩放后的 Surface（面板每帧重画，必须缓存）
+
+def _player_portrait(gender):
+    """按性别取玩家立绘原图；资产缺失/加载失败返回 None（界面静默跳过，不抛异常）。"""
+    g="female" if str(gender).lower()=="female" else "male"
+    if g not in _PLAYER_PORTRAITS:
+        _s=None
+        try:
+            _p=os.path.join(ASSET_DIR,"player_%s.png"%g)
+            if os.path.exists(_p): _s=pygame.image.load(_p)
+        except Exception:
+            _s=None
+        _PLAYER_PORTRAITS[g]=_s
+    return _PLAYER_PORTRAITS[g]
+
+def _player_thumb(gender,box_w,box_h):
+    """立绘等比缩放到 box 内并缓存（面板每帧重画，缩放结果必须复用）。"""
+    _src=_player_portrait(gender)
+    if _src is None: return None
+    _k=(gender,int(box_w),int(box_h))
+    if _k in _PLAYER_THUMBS: return _PLAYER_THUMBS[_k]
+    _sw,_sh=_src.get_width(),_src.get_height()
+    _sc=min(float(box_w)/max(1,_sw),float(box_h)/max(1,_sh))
+    _w=max(1,int(_sw*_sc)); _h=max(1,int(_sh*_sc))
+    try: _im=pygame.transform.smoothscale(_src,(_w,_h))
+    except Exception: _im=_src.copy()
+    _PLAYER_THUMBS[_k]=_im
+    return _im
 
 TEX={}          # 地形类型 -> 448² 纹理面（花田=草地调色副本）
 TEX_SEA=None    # 海面纹理（缺则程序化海面）
@@ -2649,38 +2692,52 @@ def draw_agent_anim(screen,overlay,a,selected,tick,world,warn_surf,font=None,all
 
 _EFF_CN={"gather_bonus":"采集","herb_bonus":"草药","regen_bonus":"进食回复","energy_cost":"省力",
          "build_bonus":"建造","trade_bonus":"交易","trade_radius":"交易范围","give_bonus":"赠予",
-         "magic_xp":"魔核","body_xp":"体能","all":"全属性","growth":"成长","speed_bonus":"移速",
+         "magic_xp":"魔力吸收","body_xp":"体能","all":"全属性","growth":"成长","speed_bonus":"移速",
          "needs_resist":"抗衰减","rest_bonus":"休息","wealth_start":"家资","deadline_bonus":"目标期限",
-         "blood_drain":"吸血","sword_power":"剑威","spell_power":"法术"}   # 效果键中文名（抽签屏展示用）
+         "blood_drain":"吸血","sword_power":"剑威","spell_power":"法术",
+         "affinity_bonus":"元素亲和","cleanse_bonus":"净化"}   # 效果键中文名（抽签屏展示用）
+
+def apply_move_input(player,dx,dy,world_size):
+    """方向键/WSAD 移动落地（GUI 主循环与「每纪元移动自检」共用同一实现）。
+    返回是否真的发生了位移。"""
+    if not dx and not dy: return False
+    _x0,_y0=player.fx,player.fy
+    player.move(dx,dy,world_size)
+    return (player.fx,player.fy)!=(_x0,_y0)
+
 
 def _make_sky(seed,w,h):
-    """构造静态星空底（按 seed 确定性）+ 闪烁星列表。深空背景，供开局三屏共用。"""
+    """构造静态天空底（按 seed 确定性）+ 闪烁星列表。
+    亮色黄昏星图：靛蓝天顶 → 湖蓝中天 → 暖金地平线（原版近黑底已废弃）。"""
     import random
     surf=pygame.Surface((w,h))
-    surf.fill((7,9,18))
     _r=random.Random("sky:%d"%seed)
-    for _ in range(4):                      # 星云：多层递减 alpha 的同心圆（避免硬边）
-        cx=_r.randrange(w); cy=_r.randrange(h); rad=_r.randint(140,300)
-        col=[(28,40,110),(52,30,96),(18,60,92),(70,44,40)][_r.randrange(4)]
-        for _k in range(6):
-            rr=int(rad*(1.0-0.14*_k))
-            if rr<=0: break
-            _s=pygame.Surface((w,h),pygame.SRCALPHA)
-            pygame.draw.circle(_s,col+(9,),(cx,cy),rr)
-            surf.blit(_s,(0,0))
+    _top=(26,38,80); _mid=(72,110,164); _low=(198,178,150)
+    for y in range(h):
+        t=y/float(max(1,h-1))
+        if t<0.58:
+            u=t/0.58
+            col=(int(_top[0]+(_mid[0]-_top[0])*u),int(_top[1]+(_mid[1]-_top[1])*u),
+                 int(_top[2]+(_mid[2]-_top[2])*u))
+        else:
+            u=(t-0.58)/0.42
+            col=(int(_mid[0]+(_low[0]-_mid[0])*u),int(_mid[1]+(_low[1]-_mid[1])*u),
+                 int(_mid[2]+(_low[2]-_mid[2])*u))
+        pygame.draw.line(surf,col,(0,y),(w,y))
+    # 地平线暖调由渐变本身承担，不再叠光斑（叠椭圆会出现硬边）
     tw=[]
-    for _ in range(190):
-        x=_r.randrange(w); y=_r.randrange(h); b=_r.randint(70,235)
-        pygame.draw.circle(surf,(b,b,min(255,b+25)),(x,y),_r.choice([1,1,1,2]))
-        if _r.random()<0.12: tw.append((x,y,b))
+    for _ in range(250):                    # 星点：更亮更大
+        x=_r.randrange(w); y=_r.randrange(h); b=_r.randint(130,255)
+        pygame.draw.circle(surf,(min(255,b+30),min(255,b+22),b),(x,y),_r.choice([1,1,1,2,2]))
+        if _r.random()<0.14: tw.append((x,y,b))
     return surf,tw
 
 def _draw_sky(screen,sky,tw,tick):
-    """贴星空底 + 少量星星呼吸闪烁（静态底只画一次，闪烁星逐帧重画）。"""
+    """贴天空底 + 星星呼吸闪烁（静态底只画一次，闪烁星逐帧重画）。"""
     screen.blit(sky,(0,0))
     for i,(x,y,b) in enumerate(tw):
-        _a=0.35+0.65*abs(math.sin(tick*0.03+i*1.7))
-        pygame.draw.circle(screen,(int(b*_a),int(b*_a),min(255,int(b*_a)+25)),(x,y),1)
+        _a=0.45+0.55*abs(math.sin(tick*0.03+i*1.7))
+        pygame.draw.circle(screen,(255,int(250*_a),int(225*_a)),(x,y),1)
 
 def run_era_selection(seed=0, snap=None):
     """历史纪元选择（深空星图版）：星轨上的节点=纪元，越古远离当下越远（左端最古远）；
@@ -2691,22 +2748,19 @@ def run_era_selection(seed=0, snap=None):
     SW,SH=960,640
     screen=pygame.display.set_mode((SW,SH))
     pygame.display.set_caption("选择历史纪元 — 恩利尔大陆")
-    def _lf(sz,b=False):
-        for p in CJK_FONT_FILES:
-            if os.path.exists(p):
-                try:
-                    f=pygame.font.Font(p,sz)
-                    if b: f.set_bold(True)
-                    return f
-                except Exception: pass
-        try: return pygame.font.SysFont("microsoftyahei,simhei,arial",sz,bold=b)
-        except Exception: return pygame.font.Font(None,sz+2)
-    ft=_lf(21,True); fn=_lf(13,True); fs=_lf(11); fd=_lf(12)
+    flogo=load_cjk_font(52,display=True)
+    ft=load_cjk_font(34,display=True); fn=load_cjk_font(24,True)
+    fm=load_cjk_font(17); fd=load_cjk_font(26,display=True); fh=load_cjk_font(18)
     sky,tw=_make_sky(seed,SW,SH)
     eras=EraCalendar.ERAS; n=len(eras); sel=n-1
-    GOLD=(255,210,90); DIM=(150,158,180); TEXT=(214,220,232); HINT=(140,148,170)
+    GOLD=(252,212,120); CREAM=(255,248,232); TEXT=(242,246,255)
+    DIM=(210,222,242); HINT=(236,242,252)
+    PANEL=(26,38,72); EDGE=(206,170,104)
+    ERA_COL={"genesis":(180,138,240),"theocracy":(244,208,124),"schism":(124,200,212),
+             "academy":(112,168,244),"mingyir":(244,152,122),"ayyas":(230,124,154),
+             "alpha":(126,240,186)}
     # 星轨：左端=最古远（神代），右端=当下（阿尔法纪）；沿弧线排布
-    X0,X1=110,600; YC=330
+    X0,X1=118,572; YC=404
     def _pos(i):
         t=i/float(n-1)
         return (X0+(X1-X0)*t, YC-120*t+46*math.sin(t*math.pi))
@@ -2715,89 +2769,121 @@ def run_era_selection(seed=0, snap=None):
     while True:
         tick+=1
         for ev in pygame.event.get():
-            if ev.type==pygame.QUIT: pygame.quit(); return "alpha"
+            # 不在此拆 SDL：run_gui 紧随其后自建窗口，中途 pygame.quit() 会把键盘
+            # 焦点/键态一并拆掉（Windows 真窗下重建后 WASD 失灵的嫌疑源）。
+            if ev.type==pygame.QUIT: return "alpha"
             if ev.type==pygame.KEYDOWN:
-                if ev.key==pygame.K_ESCAPE: pygame.quit(); return "alpha"
+                if ev.key==pygame.K_ESCAPE: return "alpha"
                 if ev.key in (pygame.K_LEFT,pygame.K_a,pygame.K_UP,pygame.K_w):
                     sel=(sel-1)%n
                 elif ev.key in (pygame.K_RIGHT,pygame.K_d,pygame.K_DOWN,pygame.K_s):
                     sel=(sel+1)%n
                 elif ev.key in (pygame.K_RETURN,pygame.K_SPACE):
-                    pygame.quit(); return eras[sel]["key"]
+                    return eras[sel]["key"]
         _draw_sky(screen,sky,tw,tick)
-        screen.blit(ft.render("选择历史纪元",True,GOLD),(60,34))
-        screen.blit(fs.render("恩利尔大陆 · seed=%d · 越古远的纪元在星轨上离当下越远，预演越久"%seed,True,DIM),(60,64))
-        # 星轨线
-        pygame.draw.lines(screen,(70,84,130),False,pts,2)
+        # —— 标题界面式布局（参考游戏登录页：主题背景 + 大 Logo + 单一主行动聚焦）——
+        _lt=flogo.render("第 二 现 实",True,GOLD)
+        _ls=fm.render("S E C O N D   R E A L I T Y      恩 利 尔 大 陆",True,DIM)
+        _ly=int(SH*0.03)
+        screen.blit(_lt,((SW-_lt.get_width())//2,_ly))
+        # Logo 下的一条细金线（取代大圆盘光晕：光晕会显脏）
+        pygame.draw.rect(screen,GOLD,((SW-int(_lt.get_width()*0.55))//2,
+                                      _ly+_lt.get_height()+6,
+                                      int(_lt.get_width()*0.55),2))
+        screen.blit(_ls,((SW-_ls.get_width())//2,_ly+_lt.get_height()+14))
+        # 小节标题（选中纪元=本页唯一的主行动对象）
+        _t1=ft.render("选择历史纪元",True,GOLD)
+        _ty2=int(SH*0.245)
+        screen.blit(_t1,(64,_ty2))
+        screen.blit(fm.render("seed=%d · 越古远的纪元离当下越远，预演越久"%seed,True,DIM),
+                    (66,_ty2+_t1.get_height()+8))
+        # 星轨：亮色双线 + 节点（按纪元配色）
+        pygame.draw.lines(screen,(150,176,222),False,pts,4)
+        pygame.draw.lines(screen,(226,236,255),False,pts,2)
         for i,(x,y) in enumerate(pts):
             e=eras[i]; _sel=(i==sel)
-            _r=13 if _sel else 9
-            if _sel:                                   # 选中：金色光环 + 呼吸光晕
+            _col=ERA_COL.get(e["key"],GOLD)
+            _r=11 if _sel else 8
+            if _sel:                                   # 选中：纪元色光晕 + 白环 + 脉冲
                 _p=0.5+0.5*math.sin(tick*0.08)
                 _s=pygame.Surface((SW,SH),pygame.SRCALPHA)
-                pygame.draw.circle(_s,(255,210,90,int(40+70*_p)),(int(x),int(y)),int(26+8*_p))
+                pygame.draw.circle(_s,(_col[0],_col[1],_col[2],int(60+80*_p)),(int(x),int(y)),int(30+10*_p))
                 screen.blit(_s,(0,0))
-                pygame.draw.circle(screen,GOLD,(int(x),int(y)),_r,2)
-            pygame.draw.circle(screen,(235,240,255) if _sel else (170,180,205),(int(x),int(y)),_r-4)
+                pygame.draw.circle(screen,(255,252,240),(int(x),int(y)),_r+5,2)
+            pygame.draw.circle(screen,_col,(int(x),int(y)),_r)
+            pygame.draw.circle(screen,(255,255,255),(int(x),int(y)),_r,1)
             # 标签上下错位（相邻节点不撞字）；远古年份折算成「亿年」更可读
             _up=(i%2==1)
             _ya_txt=("距今 %.0f 亿年"%(e["alpha_years_ago"]/10000.0)) if e["alpha_years_ago"]>=10000 \
                 else (("距今 %d 万年"%e["alpha_years_ago"]) if e["alpha_years_ago"]>0 else "当下")
-            _nm=fn.render(e["name"],True,GOLD if _sel else TEXT)
-            _ya=fs.render(_ya_txt,True,DIM)
-            _ny=(y-34-_nm.get_height()) if _up else (y+16)
-            _yy=(y-34-_nm.get_height()-_ya.get_height()) if _up else (y+16+_nm.get_height())
+            _nm=fn.render(e["name"],True,CREAM if _sel else TEXT)
+            _ya=fm.render(_ya_txt,True,DIM)
+            _ny=(y-22-_nm.get_height()-_ya.get_height()) if _up else (y+18)
+            _yy=(y-22-_ya.get_height()) if _up else (y+18+_nm.get_height())
             screen.blit(_nm,(int(x-_nm.get_width()/2),int(_ny)))
             screen.blit(_ya,(int(x-_ya.get_width()/2),int(_yy)))
-        # 详情面板
-        e=eras[sel]
-        _rounded(screen,(640,120,290,300),(14,17,30),radius=12,outline=(96,106,150),ow=1,alpha=235)
-        screen.blit(fd.render(e["name"],True,GOLD),(656,134))
-        _ya_txt=("距今 %d 万年前"%e["alpha_years_ago"]) if e["alpha_years_ago"]>0 else "阿尔法纪 · 当下"
-        screen.blit(fs.render(_ya_txt,True,DIM),(656,158))
-        screen.blit(fs.render("预演成本 %d tick"%e["start_tick"],True,DIM),(656,176))
-        pygame.draw.line(screen,(70,80,120),(656,198),(916,198))
-        _yy=210
-        for _line in _wrap_text(e["desc"],258,fs):
-            screen.blit(fs.render(_line,True,TEXT),(656,_yy)); _yy+=16
-        screen.blit(fs.render("Enter 确认 · ESC 跳过（默认当下）",True,HINT),(60,SH-34))
+        # 详情面板（深蓝半透明 + 金边；高度随说明长度自适应），位置随窗口比例、给小节标题让位
+        e=eras[sel]; _col=ERA_COL.get(e["key"],GOLD)
+        _dl=_wrap_text(e["desc"],244,fm)
+        _poy=int(SH*0.30); _ph=240+len(_dl)*22; _pxr=SW-318; _pw2=288
+        _rounded(screen,(_pxr,_poy,_pw2,_ph),PANEL,radius=14,outline=EDGE,ow=2,alpha=228)
+        pygame.draw.rect(screen,_col,(_pxr,_poy,_pw2,4))
+        screen.blit(fd.render(e["name"],True,GOLD),(_pxr+20,_poy+20))
+        _ya_txt=("距今 %.0f 亿年前"%(e["alpha_years_ago"]/10000.0)) if e["alpha_years_ago"]>=10000 \
+            else (("距今 %d 万年前"%e["alpha_years_ago"]) if e["alpha_years_ago"]>0 else "阿尔法纪 · 当下")
+        screen.blit(fm.render(_ya_txt,True,DIM),(_pxr+20,_poy+50))
+        screen.blit(fm.render("预演成本：%d tick"%e["start_tick"],True,DIM),(_pxr+20,_poy+74))
+        screen.blit(fm.render("世界已演化：%d 年"%e["start_tick"],True,DIM),(_pxr+20,_poy+96))
+        pygame.draw.line(screen,(120,140,190),(_pxr+20,_poy+118),(_pxr+_pw2-20,_poy+118))
+        _yy=_poy+134
+        for _line in _dl:
+            screen.blit(fm.render(_line,True,TEXT),(_pxr+20,_yy)); _yy+=22
+        _yy+=16
+        pygame.draw.line(screen,(120,140,190),(_pxr+20,_yy),(_pxr+_pw2-20,_yy)); _yy+=14
+        screen.blit(fm.render("按 Enter 进入该纪元",True,GOLD),(_pxr+20,_yy))
+        # 底部操作条
+        _rounded(screen,(56,SH-58,468,32),(24,34,64),radius=10,outline=(150,168,214),ow=1,alpha=190)
+        screen.blit(fh.render("← → 选择纪元  ·  Enter 确认  ·  ESC 跳过（默认当下）",True,HINT),(72,SH-50))
         pygame.display.flip()
         if snap:
             pygame.image.save(screen,snap); pygame.quit(); return "alpha"
         clock.tick(30)
 
-def run_birth_reveal(player, screen=None, snap=None):
+def run_birth_reveal(player, screen=None, snap=None, portrait=None):
     """降生抽签揭示（只抽两样）：职阶 + 魔力特性。
     元素亲和不单列——它随职阶或魔力特性同抽同得（用户口径 2026-11-17）；
     魔力特性觉醒率极低（演示层 ≈2%），多数时候显示「未觉醒」。
-    screen=None 时自开窗口；传入 screen 则画为游戏窗口上的全屏浮层（不夺显示）。
-    snap=路径时只渲染一帧存图后返回（UI 预览用）。"""
+    screen=None 时自开窗口；传入 screen 则画为游戏窗口上的居中小弹窗
+    （用户口径 2026-11-18：抽签揭示不要全屏，与路线选择卡同一视觉语言）。
+    snap=路径时只渲染一帧存图后返回（UI 预览用）。
+    portrait=玩家立绘 Surface（可选）：传入时弹窗加宽、立绘置左、文本右移；
+      不传则行为与原来完全一致（不崩、不画图）。"""
     import pygame, os
     if screen is None:
         pygame.init()
-        screen=pygame.display.set_mode((780,560))
+        screen=pygame.display.set_mode((640,420))
         pygame.display.set_caption("降生抽签 — 职阶与魔力特性")
     SW,SH=screen.get_width(),screen.get_height()
-    def _lf(sz,b=False):
-        for p in CJK_FONT_FILES:
-            if os.path.exists(p):
-                try:
-                    f=pygame.font.Font(p,sz)
-                    if b: f.set_bold(True)
-                    return f
-                except Exception: pass
-        try: return pygame.font.SysFont("microsoftyahei,simhei,arial",sz,bold=b)
-        except Exception: return pygame.font.Font(None,sz+2)
-    ft=_lf(20,True); fn=_lf(15,True); fs=_lf(12)
+    ft=load_cjk_font(22,True,display=True); fn=load_cjk_font(21,True); fs=load_cjk_font(15)
     sky,tw=_make_sky(7,SW,SH)
-    GOLD=(255,210,90); DIM=(150,158,180); TEXT=(214,220,232); HINT=(140,148,170)
+    GOLD=(252,212,120); DIM=(210,222,242); TEXT=(242,246,255); HINT=(236,242,252)
     _voc=getattr(player,"vocation",None)
     _tier=getattr(player,"vocation_tier",None)
-    _rar=voc.RARITY_NAMES.get(_tier,"凡阶") if _tier is not None else "凡阶"
+    _rar=voc.RARITY_NAMES.get(_tier,"普通") if _tier is not None else "普通"
+    _stars=voc.RARITY_STARS.get(_tier,"★") if _tier is not None else ""
     _eff="、".join("%s %s"%(_EFF_CN.get(k,k),
                             ("%d%%"%int(v*100)) if k in ("energy_cost","needs_resist") else "+%d%%"%int(v*100))
                    for k,v in sorted((getattr(player,"vocation_effects",{}) or {}).items()))
     _aff=getattr(player,"affinity",None)
+    # 立绘：按性别取，缩放到弹窗内（缩放结果缓存，避免每帧重算）
+    _pv=None; _pvw=0; _pvh=0
+    if portrait is not None:
+        try:
+            _sw,_sh=portrait.get_width(),portrait.get_height()
+            _pvh=max(1,min(int(SH*0.40),_sh)); _pvw=max(1,int(_pvh*_sw/max(1,_sh)))
+            _pv=pygame.transform.smoothscale(portrait,(_pvw,_pvh))
+        except Exception:
+            _pv=None; _pvw=0; _pvh=0
     clock=pygame.time.Clock(); tick=0
     while True:
         tick+=1
@@ -2811,24 +2897,52 @@ def run_birth_reveal(player, screen=None, snap=None):
                     if screen is None: pygame.quit()
                     return
         _draw_sky(screen,sky,tw,tick)
-        screen.blit(ft.render("降生抽签",True,GOLD),(SW//2-60,26))
-        screen.blit(fs.render("抽两样：职阶 · 魔力特性（元素亲和随其中同得）",True,DIM),(SW//2-140,54))
-        _k=min(1.0,tick/26.0)                    # 揭示动画：卡片淡入微缩放
-        _w,_h=int(440*_k),int(240*_k)
-        _cx,_cy=SW//2-_w//2,120
-        _rounded(screen,(_cx,_cy,_w,_h),(18,20,36),radius=14,outline=GOLD,ow=2,alpha=240)
+        _dim=pygame.Surface((SW,SH),pygame.SRCALPHA); _dim.fill((6,8,16,120))   # 暗化背景，聚焦弹窗
+        screen.blit(_dim,(0,0))
+        _k=min(1.0,tick/26.0)                    # 揭示动画：弹窗淡入微缩放（绕中心）
+        # —— 小弹窗（用户口径：抽签揭示只要一个弹窗，与路线选择卡同一视觉语言）——
+        # 带立绘时加宽弹窗：立绘在左、文本在右（立绘完整可见，不被面板裁切）
+        _pw=max(440,min(SW*0.46,470)); _ph=max(250,min(SH*0.42,250))
+        if _pv is not None: _pw+=_pvw+46
+        _w,_h=max(1,int(_pw*_k)),max(1,int(_ph*_k))
+        _px,_py=(SW-_w)//2,(SH-_h)//2
+        _pu=0.5+0.5*math.sin(tick*0.08)
+        _glow=pygame.Surface((SW,SH),pygame.SRCALPHA)
+        pygame.draw.rect(_glow,(255,212,120,int(12+20*_pu)),(_px-6,_py-6,_w+12,_h+12),
+                         border_radius=18)
+        screen.blit(_glow,(0,0))
+        _rounded(screen,(_px,_py,_w,_h),(26,34,62),radius=14,outline=GOLD,ow=2,alpha=240)
+        _tw=_pw-76                                # 文本可用宽（左右各留 38px 边距）
         if _k>=1.0:
-            screen.blit(fn.render("职阶：%s（%s）"%(_voc or "未抽签",_rar),True,GOLD),(SW//2-170,_cy+24))
-            screen.blit(fs.render(("加成："+_eff) if _eff else "加成：无",True,TEXT),(SW//2-170,_cy+54))
+            _t1=ft.render("降生抽签",True,GOLD)
+            screen.blit(_t1,(_px+(_pw-_t1.get_width())//2,_py+14))
+            _t2=fs.render("抽两样：职阶 · 魔力特性（元素亲和随其中同得）",True,DIM)
+            screen.blit(_t2,(_px+(_pw-_t2.get_width())//2,_py+46))
+            _lx=_px+38; _ry=_py+74
+            if _pv is not None:                   # 立绘置左（完整可见），文本整体右移
+                screen.blit(_pv,(_px+38,_py+74))
+                pygame.draw.rect(screen,(198,166,104),(_px+34,_py+70,_pvw+8,_pvh+8),2,
+                                 border_radius=8)
+                _lx+=_pvw+18; _tw-=_pvw+18
+            screen.blit(fn.render("职阶：%s  %s（%s）"%(_voc or "未抽签",_stars,_rar),
+                             True,GOLD),(_lx,_ry)); _ry+=30
+            for _ln in _wrap_text(("加成："+_eff) if _eff else "加成：无",_tw,fs):
+                screen.blit(fs.render(_ln,True,TEXT),(_lx,_ry)); _ry+=21
             if _aff:
-                screen.blit(fn.render("魔力特性：%s"%_aff,True,(200,160,255)),(SW//2-170,_cy+96))
-                screen.blit(fs.render(getattr(player,"affinity_text",""),True,DIM),(SW//2-170,_cy+120))
+                screen.blit(fn.render("魔力特性：%s"%_aff,True,(200,160,255)),
+                            (_lx,_ry)); _ry+=30
+                for _ln in _wrap_text(getattr(player,"affinity_text",""),_tw,fs):
+                    screen.blit(fs.render(_ln,True,DIM),(_lx,_ry)); _ry+=20
             else:
-                screen.blit(fn.render("魔力特性：未觉醒",True,(150,158,180)),(SW//2-170,_cy+96))
-                screen.blit(fs.render("十分之一者才有——本次你不在其中",True,DIM),(SW//2-170,_cy+120))
+                screen.blit(fn.render("魔力特性：未觉醒",True,(150,158,180)),
+                            (_lx,_ry)); _ry+=30
+                screen.blit(fs.render("十分之一者才有——本次你不在其中",True,DIM),
+                            (_lx,_ry))
         else:
-            screen.blit(fs.render("抽签中…",True,DIM),(SW//2-24,_cy+110))
-        screen.blit(fs.render("Enter / ESC 继续",True,HINT),(SW//2-60,SH-34))
+            screen.blit(fs.render("抽签中…",True,DIM),
+                        ((SW-fs.size("抽签中…")[0])//2,_py+_h//2-8))
+        _th=fs.render("Enter / ESC 继续",True,HINT)
+        screen.blit(_th,(_px+(_pw-_th.get_width())//2,_py+_ph-26))
         pygame.display.flip()
         if snap:
             pygame.image.save(screen,snap)
@@ -2836,10 +2950,102 @@ def run_birth_reveal(player, screen=None, snap=None):
             return
         clock.tick(30)
 
+def run_gender_selection(seed=0, screen=None, snap=None, portraits=None):
+    """开局性别选择（男 / 女，各带立绘预览）——与路线选择卡同一视觉语言。
+    返回 "male" / "female"；ESC 或取消回落默认 "male"（不得让玩家卡在选择界面）。
+    portraits={"male":Surface,"female":Surface} 可选，缺失则该项只显示文字标签。
+    screen=None 时自开窗口；传入 screen 则画为游戏窗口上的浮层（不夺显示）。
+    snap=路径时只渲染一帧存图后返回（UI 预览用）。"""
+    import pygame, os
+    if screen is None:
+        pygame.init()
+        screen=pygame.display.set_mode((900,600))
+        pygame.display.set_caption("选择性别 — 男 / 女")
+    SW,SH=screen.get_width(),screen.get_height()
+    ft=load_cjk_font(30,display=True); fn=load_cjk_font(22,display=True)
+    fs=load_cjk_font(15); fh=load_cjk_font(16)
+    sky,tw=_make_sky(seed+3,SW,SH)
+    GOLD=(252,212,120); DIM=(210,222,242); TEXT=(242,246,255); HINT=(236,242,252)
+    opts=[("male","男","男性立绘 · 沉稳坚毅"),("female","女","女性立绘 · 灵动机敏")]
+    sel=0; clock=pygame.time.Clock(); tick=0
+    _hit_rects=[]                      # 两张卡的点击热区（首帧绘制前即为空表，鼠标事件安全）
+    while True:
+        tick+=1
+        for ev in pygame.event.get():
+            if ev.type==pygame.QUIT:
+                if screen is None: pygame.quit()
+                return "male"
+            if ev.type==pygame.KEYDOWN:
+                if ev.key==pygame.K_ESCAPE:
+                    if screen is None: pygame.quit()
+                    return "male"
+                if ev.key in (pygame.K_UP,pygame.K_w,pygame.K_LEFT,pygame.K_a): sel=0
+                elif ev.key in (pygame.K_DOWN,pygame.K_s,pygame.K_RIGHT,pygame.K_d): sel=1
+                elif ev.key in (pygame.K_RETURN,pygame.K_SPACE):
+                    if screen is None: pygame.quit()
+                    return opts[sel][0]
+            if ev.type==pygame.MOUSEBUTTONDOWN and ev.button==1:
+                for i in (0,1):
+                    if _hit_rects and i<len(_hit_rects) and _hit_rects[i].collidepoint(ev.pos):
+                        if screen is None: pygame.quit()
+                        return opts[i][0]
+        _draw_sky(screen,sky,tw,tick)
+        _dim=pygame.Surface((SW,SH),pygame.SRCALPHA); _dim.fill((6,8,16,132))
+        screen.blit(_dim,(0,0))
+        _pw=int(min(SW*0.66,720)); _ph=int(min(SH*0.62,420))
+        _px,_py=(SW-_pw)//2,max(8,(SH-_ph)//2)
+        _pu=0.5+0.5*math.sin(tick*0.08)
+        _glow=pygame.Surface((SW,SH),pygame.SRCALPHA)
+        pygame.draw.rect(_glow,(255,212,120,int(12+20*_pu)),(_px-6,_py-6,_pw+12,_ph+12),
+                         border_radius=18)
+        screen.blit(_glow,(0,0))
+        _rounded(screen,(_px,_py,_pw,_ph),(26,34,62),radius=14,outline=GOLD,ow=2,alpha=240)
+        _t1=ft.render("选择性别",True,GOLD)
+        screen.blit(_t1,(_px+(_pw-_t1.get_width())//2,_py+int(_ph*0.06)))
+        _t2=fs.render("你的角色形象将贯穿整个世界",True,DIM)
+        screen.blit(_t2,(_px+(_pw-_t2.get_width())//2,_py+int(_ph*0.06)+38))
+        # 两张卡：各带立绘预览（无立绘资产则只出文字标签，不崩）
+        _hit_rects=[]
+        _cw=int(_pw*0.38); _ch=int(_ph*0.50)
+        _gap=int(_pw*0.06); _ix0=_px+(_pw-_cw*2-_gap)//2; _iy=_py+int(_ph*0.26)
+        for i,(_k,name,desc) in enumerate(opts):
+            _ix=_ix0+i*(_cw+_gap)
+            _is=(i==sel)
+            if _is:
+                _rounded(screen,(_ix-10,_iy-8,_cw+20,_ch+16),(255,214,120),
+                         radius=12,alpha=26)
+            _rounded(screen,(_ix,_iy,_cw,_ch),(22,26,44),radius=10,
+                     outline=GOLD if _is else (96,106,140),ow=2 if _is else 1,alpha=245)
+            _hit_rects.append(pygame.Rect(_ix,_iy,_cw,_ch))
+            _pv=None
+            if portraits:
+                try: _pv=portraits.get(_k)
+                except Exception: _pv=None
+            if _pv is not None:
+                _phh=_ch-64; _phw=max(1,int(_phh*_pv.get_width()/max(1,_pv.get_height())))
+                if _phw>_cw-24:
+                    _phw=_cw-24; _phh=max(1,int(_phw*_pv.get_height()/max(1,_pv.get_width())))
+                try: _im=pygame.transform.smoothscale(_pv,(_phw,_phh))
+                except Exception: _im=None
+                if _im is not None:
+                    screen.blit(_im,(_ix+(_cw-_phw)//2,_iy+10))
+            _nl=fn.render(name,True,GOLD if _is else TEXT)
+            screen.blit(_nl,(_ix+(_cw-_nl.get_width())//2,_iy+_ch-46))
+            _dl=fs.render(desc,True,DIM if _is else (140,150,175))
+            screen.blit(_dl,(_ix+(_cw-_dl.get_width())//2,_iy+_ch-22))
+        _th=fh.render("← → 选择 · Enter 确认 · ESC 默认男 · 也可点击卡片",True,HINT)
+        screen.blit(_th,(SW//2-_th.get_width()//2,_py+_ph-int(_ph*0.08)))
+        pygame.display.flip()
+        if snap:
+            pygame.image.save(screen,snap)
+            if screen is None: pygame.quit()
+            return "male"
+        clock.tick(30)
+
 def run_route_selection(seed=0, screen=None, snap=None):
     """修炼路线选择（深空版，与纪元星图同一视觉语言）：
-    法师=冥想法主攻魔核；剑士=呼吸法主攻魔力环；两条都带体质改造（炼化精血）。
-    主轨 2 阶解锁另一条成长线 → 后期可三线并行（魔力+体能+魔核）。
+    法师=魔核起步 +10；剑士=体能起步 +10 与步履轻快——仅起手侧重，
+    三线（魔核/魔力环/体能）开局全开、并行成长（用户口径 2026-11-18）。
     screen=None 时自开窗口；传入 screen 则画为游戏窗口上的全屏浮层（不夺显示）。
     snap=路径时只渲染一帧存图后返回（UI 预览用）。"""
     import pygame, os
@@ -2858,13 +3064,14 @@ def run_route_selection(seed=0, screen=None, snap=None):
                 except Exception: pass
         try: return pygame.font.SysFont("microsoftyahei,simhei,arial",sz,bold=b)
         except Exception: return pygame.font.Font(None,sz+2)
-    ft=_lf(19,True); fn=_lf(16,True); fs=_lf(11)
+    ft=load_cjk_font(32,display=True); fn=load_cjk_font(24,display=True)
+    fs=load_cjk_font(15); fh=load_cjk_font(16)
     sky,tw=_make_sky(seed+1,SW,SH)
-    GOLD=(255,210,90); DIM=(150,158,180); TEXT=(214,220,232); HINT=(140,148,170)
+    GOLD=(252,212,120); DIM=(210,222,242); TEXT=(242,246,255); HINT=(236,242,252)
     routes=[("magic","法师","冥想法 · 蕴养魔核","魔核+10 · 魔力池回复+25%",
-             "冥想（魔核）· 炼化（体能）· 2 阶后解锁呼吸法（魔力环）"),
+             "三线开局全开（魔核/魔力环/体能）· 仅起手侧重魔核"),
             ("sword","剑士","呼吸法 · 蕴养心脏","体能+10 · 移速+5%",
-             "呼吸法（魔力环）· 炼化（体能）· 2 阶后解锁冥想（魔核）")]
+             "三线开局全开（魔核/魔力环/体能）· 仅起手侧重体能")]
     sel=0; clock=pygame.time.Clock(); tick=0
     while True:
         tick+=1
@@ -2882,25 +3089,32 @@ def run_route_selection(seed=0, screen=None, snap=None):
                     if screen is None: pygame.quit()
                     return routes[sel][0]
         _draw_sky(screen,sky,tw,tick)
-        screen.blit(ft.render("选择修炼路线",True,GOLD),(SW//2-80,28))
-        screen.blit(fs.render("路线决定起手侧重；主轨 2 阶解锁另一条成长线，后期可三线并行",True,DIM),(SW//2-230,58))
+        # —— 小弹窗（用户口径：路线选择只要一个弹窗，不要全屏巨卡）——
+        _dim=pygame.Surface((SW,SH),pygame.SRCALPHA); _dim.fill((6,8,16,132))
+        screen.blit(_dim,(0,0))
+        _pw=int(min(SW*0.54,640)); _ph=int(min(SH*0.52,360))
+        _px,_py=(SW-_pw)//2,max(8,(SH-_ph)//2)
+        _pu=0.5+0.5*math.sin(tick*0.08)
+        _glow=pygame.Surface((SW,SH),pygame.SRCALPHA)
+        pygame.draw.rect(_glow,(255,212,120,int(12+20*_pu)),(_px-6,_py-6,_pw+12,_ph+12),
+                         border_radius=18)
+        screen.blit(_glow,(0,0))
+        _rounded(screen,(_px,_py,_pw,_ph),(26,34,62),radius=14,outline=GOLD,ow=2,alpha=240)
+        _t1=ft.render("选择修炼路线",True,GOLD)
+        screen.blit(_t1,(_px+(_pw-_t1.get_width())//2,_py+int(_ph*0.07)))
+        _ix=_px+int(_pw*0.075); _iw=_pw-int(_pw*0.15)
+        _ry=_py+int(_ph*0.26); _rh=int(_ph*0.255)
         for i,(_k,name,l1,l2,l3) in enumerate(routes):
-            cx=90+i*380; cy=118; w,h=300,206
             _sel=(i==sel)
             if _sel:
-                _p=0.5+0.5*math.sin(tick*0.08)
-                _s=pygame.Surface((SW,SH),pygame.SRCALPHA)
-                pygame.draw.rect(_s,(255,210,90,int(22+38*_p)),(cx-6,cy-6,w+12,h+12),border_radius=18)
-                screen.blit(_s,(0,0))
-            _rounded(screen,(cx,cy,w,h),(20,23,40) if _sel else (14,16,28),radius=14,
-                     outline=GOLD if _sel else (78,86,124),ow=2 if _sel else 1,alpha=238)
-            screen.blit(fn.render(name,True,GOLD if _sel else TEXT),(cx+24,cy+20))
-            screen.blit(fs.render(l1,True,(200,210,235)),(cx+24,cy+58))
-            screen.blit(fs.render("起手："+l2,True,DIM),(cx+24,cy+80))
-            pygame.draw.line(screen,(70,80,120),(cx+24,cy+106),(cx+w-24,cy+106))
-            for j,_ln in enumerate(_wrap_text(l3,w-48,fs)):
-                screen.blit(fs.render(_ln,True,DIM),(cx+24,cy+118+j*16))
-        screen.blit(fs.render("← → 选择 · Enter 确认 · ESC 默认法师",True,HINT),(SW//2-120,SH-34))
+                _rounded(screen,(_ix-12,_ry-6,_iw+24,_rh+12),(255,214,120),
+                         radius=10,alpha=26)
+            screen.blit(fn.render(name,True,GOLD if _sel else TEXT),(_ix,_ry))
+            screen.blit(fs.render("%s ｜ %s"%(l1,l2),True,TEXT),(_ix,_ry+int(_rh*0.42)))
+            screen.blit(fs.render(l3,True,DIM),(_ix,_ry+int(_rh*0.42)+22))
+            _ry+=int(_ph*0.30)
+        _th=fh.render("← → 选择 · Enter 确认 · ESC 默认法师",True,HINT)
+        screen.blit(_th,(SW//2-_th.get_width()//2,_py+_ph-int(_ph*0.10)))
         pygame.display.flip()
         if snap:
             pygame.image.save(screen,snap)
@@ -2918,7 +3132,7 @@ def _wrap_text(txt,wpx,font):
     return out
 
 def render_ui_previews(outdir="ui_preview", seed=0):
-    """生成开局三屏预览图（纪元星图 / 抽签揭示 / 路线选择），供 UI 走查。"""
+    """生成开局四屏预览图（纪元星图 / 性别选择 / 抽签揭示 / 路线选择），供 UI 走查。"""
     import os as _os
     _os.makedirs(outdir,exist_ok=True)
     os.environ.setdefault("SDL_VIDEODRIVER","dummy")
@@ -2926,12 +3140,18 @@ def render_ui_previews(outdir="ui_preview", seed=0):
     _w=NohnWorld(WorldConfig(world_size=24,initial_agents=4,initial_resources=6,
                              initial_buildings=1,seed=seed))
     _p=_w.add_player(route=None)
-    run_birth_reveal(_p, snap=_os.path.join(outdir,"ui_birth.png"))
+    _prts={}
+    for _g in ("male","female"):
+        _im=_player_portrait(_g)
+        if _im is not None: _prts[_g]=_im
+    run_gender_selection(seed=seed, snap=_os.path.join(outdir,"ui_gender.png"), portraits=_prts)
+    run_birth_reveal(_p, snap=_os.path.join(outdir,"ui_birth.png"),
+                     portrait=_player_portrait("male"))
     run_route_selection(seed=seed, snap=_os.path.join(outdir,"ui_route.png"))
     print("UI 预览已生成：%s"%_os.path.abspath(outdir))
 
 def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config=None,
-            auto_story=False, fullscreen=False, route=None, auto_birth=False):
+            auto_story=False, fullscreen=False, route=None, auto_birth=False, map_shot=None):
     global WW,WH,MAP_W,MAP_H,PANEL_W,STATS_H    # 布局随窗口尺寸重算（HUD 读的是这几个）
     import pygame
     from collections import deque
@@ -2950,6 +3170,8 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
     cam_x=0.0; cam_y=0.0
     cam_free=False                            # 自由镜头（M）：True 时解除相机软跟随
     _btn_rects={}                          # 玩家卡按钮的面板局部矩形（绘制时刷新）：action→(x,y,w,h)
+    _screen_btns={}                        # 屏幕坐标按钮（星标等，绘制时刷新）：点击用屏幕坐标判定
+    _floating_rects=[]                     # 悬浮 HUD 矩形（每帧刷新）：点击/拖拽不落到地图
     panel_surf=None; panel_scroll=0; panel_content_h=0   # 右侧面板离屏画布 + 滚动
     import os
     def _load_font(size,bold=False):
@@ -2964,6 +3186,12 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
         except Exception: return pygame.font.Font(None,size+2)
     font=_load_font(12); font_b=_load_font(13,True); font_s=_load_font(10)
     font_t=_load_font(16,True)
+    _font_cache={}                     # 缩放补偿用的动态字号缓存（避免每帧重载字体）
+    def _font_at(size,bold=False):
+        key=(int(size),bool(bold)); f=_font_cache.get(key)
+        if f is None:
+            f=_load_font(int(size),bold); _font_cache[key]=f
+        return f
     clock=pygame.time.Clock()
 
     def _compact_legend_h():
@@ -2981,18 +3209,31 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
             x+=8
         return rows*rh
 
+    def _legend_rows(w):
+        """紧凑流式图例在给定宽度下的行数（与 draw_legend 紧凑分支同口径）。"""
+        rh=font_s.get_linesize()+2
+        x=10; rows=1
+        for gname,items,_shape in _legend_groups():
+            gw=font_b.size(gname)[0]+10
+            if x+gw>w: x=10; rows+=1
+            x+=gw
+            for lab,_col in items:
+                iw=14+font_s.size(lab)[0]+12
+                if x+iw>w: x=10; rows+=1
+                x+=iw
+            x+=8
+        return rows
+
     def _apply_layout():
-        """面板/底栏分档 + 底栏高度贴合图例内容：紧凑模式下不留大片死黑。"""
+        """地图铺满整窗，HUD 全部改为悬浮卡片（原神式）——不再有右侧/底部的死黑大边。"""
         global PANEL_W,STATS_H,MAP_W,MAP_H
         PANEL_W,STATS_H=_layout_sizes(WW,WH)
-        if STATS_H-23 < 43+11*font_s.get_linesize()+8:
-            STATS_H=23+_compact_legend_h()+8
-        MAP_W=max(240,WW-PANEL_W); MAP_H=max(180,WH-STATS_H)
+        MAP_W=max(240,WW); MAP_H=max(180,WH)
 
     _apply_layout()
     # zoom=1 为 1:1 像素；默认自适应把整岛铺进视口（小窗口看全图，大窗口不放大糊像素）
     def _fit_zoom():
-        return max(0.15,min(1.0,MAP_W/float(WMAP_W),MAP_H/1060.0))
+        return max(0.15,min(1.0,MAP_W/float(WMAP_W),MAP_H/float(WMAP_H)))
     zoom=1.0; zoom_auto=False   # 默认 1:1 像素（清晰优先，相机跟随玩家）；0 键可切全图概览
     config=config or WorldConfig(world_size=WORLD_SIZE,initial_agents=30,initial_resources=80,initial_buildings=8,seed=seed)
     import goal_system as goal_mod
@@ -3028,15 +3269,30 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
         player=world.add_player(route=None)
     player.facing=math.pi/2                  # 初始面朝下（像素小人四向）
     if not auto_birth:
-        run_birth_reveal(player, screen=screen)            # 抽签揭示（画在游戏窗口上）
-        if route is None: route=run_route_selection(seed=seed, screen=screen)
+        # 开局顺序：性别选择 → 出生揭示 → 路线选择（三页均为独立小窗·用户口径 2026-11-18）
+        _prts={}
+        for _g in ("male","female"):
+            _p=_player_portrait(_g)
+            if _p is not None: _prts[_g]=_p
+        _gsel=run_gender_selection(seed=seed, portraits=_prts)
+        player.gender=_gsel if _gsel in ("male","female") else "male"
+        run_birth_reveal(player,
+                         portrait=_player_portrait(player.gender))   # 抽签揭示（独立窗口）
+        if route is None: route=run_route_selection(seed=seed)
         if route is None: route="magic"
         player.apply_route(route)
+        pygame.init()                        # 独立窗口退出时已 quit → 重建主窗口
+        screen=pygame.display.set_mode((WW,WH))
+        pygame.display.set_caption("Second Reality v2.0 - Anime World (seed=%d)"%seed)
     player_walk_phase=0.0
     drag=None                          # 左键/右键/中键拖拽平移相机（点击另走 _do_click）
+    drag_mode="cam"                    # 拖拽模式："cam"=平移相机 / "player"=拖玩家走位
+    _drag_target=None                  # 拖玩家时鼠标下的目标格（拖动中实时刷新，松手才生效）
+    player_move_target=None            # 走位目标格（松手记录；到达即清空；键盘优先时清空）
+    cam_hold=False; cam_hold_pos=(0.0,0.0)   # 拖动驻留：松手后镜头停在原地，玩家一移动才恢复软跟随
     click_fx=[0,0,0]                   # 点击脉冲：[gx,gy,剩余帧]
     build_mode=False; build_type="house"
-    running=True; paused=False; speed=tps; selected=None
+    running=True; paused=False; speed=max(1,int(settings.get("speed",tps) or tps)); selected=None
     _acc=0.0                           # 固定步长积分器：1 真实秒 = 1 sim tick（speed 倍速）
     _prev_pos={}                       # sim tick 前位置快照（渲染插值用）
     render_frac=0.0                    # 当前 tick 内插值进度 0..1
@@ -3050,6 +3306,7 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
     show_eventfx=bool(settings.get("eventfx",True))
     show_daynight=bool(settings.get("daynight",True))
     show_helpbar=bool(settings.get("helpbar",True))
+    panel_open=bool(settings.get("panel_open",False))   # 统计面板开关（右上角星标）
     load_generated_assets()                        # 生成资产就位则纹理化，缺项回退程序化
     sea_surf=build_sea(seed)
     props=terrain_props(seed,world.buildings)          # 林木/岩石/花丛（只画，不参与仿真）
@@ -3088,8 +3345,8 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
                 feed.append("t%-5d %-4s %s (gen%d)"%(world._tick,EVENT_LABEL["birth"],a.aid,a.generation))
             last_wb=world._wb
 
-    def draw_heat_glow():
-        """财富热力 → 角色脚下的暖光晕（动漫风格化）"""
+    def draw_heat_glow(visible):
+        """财富热力 → 角色脚下的暖光晕（动漫风格化）；visible(x,y) 做可视区剔除。"""
         if not show_heat: return
         denom=math.log1p(1200.0)
         for a in world.agents:
@@ -3097,17 +3354,28 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
             n=math.log1p(max(0.0,a.wealth))/denom
             if n<=0.02: continue
             gxp,gyp=grid_ground(a.pos.x,a.pos.y)
+            if not visible(gxp,gyp): continue
             col=(255,196,110) if n<0.5 else (255,150,70)
             for rr,al in ((13,22),(9,36),(6,54)):
                 pygame.draw.circle(overlay,col+(al,),(gxp,gyp-4),rr)
 
-    def draw_world():
-        screen.blit(sea_surf,(0,0))
-        screen.blit(shadow_surf,(0,0))
-        screen.blit(ground_surf,(0,0))
-        overlay.fill((0,0,0,0))
-        draw_heat_glow()
-        # 关系线（半透明层）
+    def draw_world(rect):
+        """按可视 rect 局部重绘：zoom=1 时成本≈视口面积，与画布大小解耦；
+        zoom<1（全图概览）时 rect 覆盖全幅，退化为整幅重绘。"""
+        sx,sy,sw,sh=rect
+        def _in(x,y,pad=64):
+            return (sx-pad)<=x<=(sx+sw+pad) and (sy-pad)<=y<=(sy+sh+pad)
+        def _seg_in(x1,y1,x2,y2,pad=64):
+            return not (max(x1,x2)<sx-pad or min(x1,x2)>sx+sw+pad or
+                        max(y1,y2)<sy-pad or min(y1,y2)>sy+sh+pad)
+        screen.set_clip(rect)
+        screen.blit(sea_surf,(sx,sy),rect)
+        screen.blit(shadow_surf,(sx,sy),rect)
+        screen.blit(ground_surf,(sx,sy),rect)
+        overlay.set_clip(rect)
+        overlay.fill((0,0,0,0),rect)
+        draw_heat_glow(_in)
+        # 关系线（半透明层）；两端都在视口外的连线跳过
         for a in world.agents:
             if not a.alive: continue
             ax,ay=grid_ground(a.pos.x,a.pos.y)
@@ -3115,45 +3383,65 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
                 p=world.find_agent(a.partner_id)
                 if p and p.alive:
                     px,py=grid_ground(p.pos.x,p.pos.y)
-                    pygame.draw.line(overlay,COLORS["partner"]+(120,),(ax,ay),(px,py),2)
+                    if _seg_in(ax,ay,px,py):
+                        pygame.draw.line(overlay,COLORS["partner"]+(120,),(ax,ay),(px,py),2)
             if show_graph:
                 for fid in a.friends:
                     if fid<=a.aid: continue
                     f=world.find_agent(fid)
                     if f and f.alive:
                         fx2,fy2=grid_ground(f.pos.x,f.pos.y)
-                        pygame.draw.line(overlay,COLORS["friend"]+(54,),(ax,ay),(fx2,fy2),2)
+                        if _seg_in(ax,ay,fx2,fy2):
+                            pygame.draw.line(overlay,COLORS["friend"]+(54,),(ax,ay),(fx2,fy2),2)
         # 地面阴影（建筑/资源/角色）
         for b in world.buildings:
             if BLD_SPR.get(b["type"]) is not None: continue   # 生成立绘自带阴影
             gxp,gyp=grid_ground(b["pos"][0],b["pos"][1])
+            if not _in(gxp,gyp): continue
             _draw_shadow(overlay,gxp,gyp,30,8)
         for r in world.resources:
             if r["amount"]<=0: continue
             gxp,gyp=grid_ground(r["pos"][0],r["pos"][1])
+            if not _in(gxp,gyp): continue
             _draw_shadow(overlay,gxp,gyp,12,4)
         for a in world.agents:
             gxp,gyp=grid_ground(a.pos.x,a.pos.y)
+            if not _in(gxp,gyp): continue
             _draw_shadow(overlay,gxp,gyp,22,7)
-        # 昼夜/季节色调
+        # 昼夜/季节色调（只铺可视区）
         if show_daynight:
             ph=(world._tick%240)/240.0
             tint=_lerp_color((15,25,65),(75,50,10),abs(math.sin(ph*math.pi)))
-            overlay.fill(tint+(18,))
-        screen.blit(overlay,(0,0))
-        # 实体按深度排序（画家算法：近的晚画）
+            overlay.fill(tint+(18,),rect)
+        screen.blit(overlay,(sx,sy),rect)
+        # 拖拽走位指示：玩家 → 目标格（拖拽中用实时格，已松手走位用锁定目标）
+        # 画在世界画布上而不是 overlay：overlay 会被昼夜色调 fill 覆盖掉。
+        _mt=_drag_target if _drag_target is not None else player_move_target
+        if _mt is not None and player is not None:
+            _sx=OX+player.fx*CELL+CELL//2; _sy=OY+player.fy*CELL+CELL//2
+            _tx,_ty=tile_center(_mt[0],_mt[1])
+            if _seg_in(_sx,_sy,_tx,_ty):
+                pygame.draw.line(screen,(255,225,120),(_sx,_sy),(_tx,_ty),3)
+            pygame.draw.polygon(screen,(255,242,190),
+                [(_tx,_ty-TH2),(_tx+TW2,_ty),(_tx,_ty+TH2),(_tx-TW2,_ty)],2)
+        # 实体按深度排序（画家算法：近的晚画）；先按可视 rect+64 剔除再排序
         ents=[]
         for p in props:
+            if not _in(*tile_center(p["gx"],p["gy"])): continue
             ents.append((p["gx"]+p["gy"],-1,("t",p)))
         for b in world.buildings:
+            if not _in(*grid_ground(b["pos"][0],b["pos"][1])): continue
             ents.append((b["pos"][0]+b["pos"][1],0,("b",b)))
         for r in world.resources:
             if r["amount"]<=0: continue
+            if not _in(*grid_ground(r["pos"][0],r["pos"][1])): continue
             ents.append((r["pos"][0]+r["pos"][1],1,("r",r)))
         for a in world.agents:
+            if not _in(*grid_ground(a.pos.x,a.pos.y)): continue
             ents.append((a.pos.x+a.pos.y,2,("a",a)))
         if world.player:
-            ents.append((world.player.fx+world.player.fy,3,("p",world.player)))
+            if _in(*grid_ground(*_render_xy(world.player))):
+                ents.append((world.player.fx+world.player.fy,3,("p",world.player)))
         for c in LORE_NPCS:
             if CHAR_SPR.get(c[0]) is None or not _lore_visible(c[0],world._tick): continue
             if c[0] not in _LORE_ANCHOR:            # 现身瞬间定格锚点（玩家近旁，确定性偏移）
@@ -3165,6 +3453,7 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
                 del _LORE_ANCHOR[c[0]]              # 离场清锚点（下次现身重定）
             if c[0] in _LORE_ANCHOR:
                 _ax,_ay,_t0=_LORE_ANCHOR[c[0]]
+                if not _in(*grid_ground(_ax,_ay)): continue
                 ents.append((_ax+_ay,2,("c",(c[0],c[1],_ax,_ay))))
         ents.sort(key=lambda e:(e[0],e[1]))
         # 气泡去重叠：同一屏幕网格内只让一个开口，选中的必开口
@@ -3172,6 +3461,7 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
         for a in sorted(world.agents,key=lambda x:(x.pos.x+x.pos.y,x.aid)):
             if not a.alive: continue
             gxp,_gyp=grid_ground(a.pos.x,a.pos.y)
+            if not _in(gxp,_gyp): continue
             k=gxp//56
             if _bub_seen.get(k): continue
             _bub_seen[k]=1; _bub_ok.add(a.aid)
@@ -3204,10 +3494,30 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
                 if build_mode:
                     pygame.draw.rect(screen,(100,255,100),(gxp-16,gyp-16,32,32),2)
                 _bob=int(math.sin(world._tick*0.1)*3)          # 玩家标识：人群里一眼认出
-                _my2=gyp-52+_bob
-                pygame.draw.polygon(screen,PAL["gold"],[(gxp-7,_my2),(gxp+7,_my2),(gxp,_my2+9)])
-                screen.blit(font_s.render("你",True,PAL["gold"]),(gxp-8,_my2-16))
-                pygame.draw.circle(screen,PAL["gold"],(gxp,gyp+2),11,1)
+                # 缩放补偿：标记画在世界画布上（随整体缩放），缩得越小越要放大画，
+                # 否则玩家标记会在小比例下糊成一团。k=max(1, 1/zoom)，上限 3。
+                _k=max(1.0,min(3.0,1.0/max(zoom,0.2)))
+                # 脚下高亮光环：外圈实线描边 + 内圈淡光晕（半径大于居民可见范围 VISION 格）
+                _hr=max(int(round(17*_k)),int(round((VISION*CELL+8)*_k)))
+                _gl=pygame.Surface((_hr*2+16,_hr*2+16),pygame.SRCALPHA)
+                pygame.draw.circle(_gl,(255,206,96,52),(_hr+8,_hr+8),_hr+6)
+                pygame.draw.circle(_gl,(255,236,176,86),(_hr+8,_hr+8),max(2,_hr//3))
+                screen.blit(_gl,(gxp-_hr-8,gyp+2-_hr-8))
+                pygame.draw.circle(screen,(255,238,180),(gxp,gyp+2),_hr,max(1,int(round(2*_k))))
+                pygame.draw.circle(screen,PAL["gold"],(gxp,gyp+2),_hr+2,1)
+                # 头顶名牌：深色底板 + 金色描边 + "你"（浅色地形上也可读）
+                _fnt=_font_at(max(9,int(round(13*_k))),True)
+                _tw=_fnt.size("你")[0]; _th=_fnt.get_linesize()
+                _pw=_tw+int(round(12*_k)); _phh=_th+int(round(8*_k))
+                _pbot=gyp-int(round(40*_k))+_bob
+                _plate=pygame.Rect(gxp-_pw//2,_pbot-_phh,_pw,_phh)
+                _rounded(screen,_plate,(26,22,32),radius=max(3,int(round(6*_k))),
+                         outline=(255,214,120),ow=max(1,int(round(2*_k))),alpha=240)
+                screen.blit(_fnt.render("你",True,(255,240,180)),
+                            (gxp-_tw//2,_pbot-_phh+int(round(4*_k))))
+                pygame.draw.polygon(screen,(255,214,120),
+                    [(gxp-int(round(5*_k)),_pbot+1),(gxp+int(round(5*_k)),_pbot+1),
+                     (gxp,_pbot+int(round(7*_k)))])
                 _pline=("就这里吧…" if build_mode else
                         ("做个买卖？" if player.action_mode=="trade" else None))
                 if _pline:
@@ -3228,6 +3538,8 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
             for oxx,oyy in ((1,0),(-1,0),(0,1),(0,-1)):
                 screen.blit(font_b.render(f["t"],True,PAL["ink"]),(f["x"]-4+oxx,f["y"]-rise+oyy))
             screen.blit(font_b.render(f["t"],True,f["c"]),(f["x"]-4,f["y"]-rise))
+        screen.set_clip(None)
+        overlay.set_clip(None)
         # 天穹裂变（tick≥800 纪元界）：天穹裂痕辉光叠在地图最上层，纯渲染层
         # 天穹裂痕不上地图（用户口径：属剧情动画素材）——SKY_RIFT 已加载备用
 
@@ -3257,9 +3569,9 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
             pygame.draw.circle(screen,col,(x+5+k*92,y+4),3)
             screen.blit(font_s.render("%s %.2f"%(lab,dq[-1] if dq else 0.0),True,col),(x+12+k*92,y))
 
-    def draw_legend(x0,y0):
+    def draw_legend(x0,y0,compact=False,wrapw=None):
         _lh=font_s.get_linesize()      # 行距=真实行高（旧 10px 行距会让中文标签上下叠字）
-        if WH-y0>=43+11*_lh+8:
+        if (not compact) and WH-y0>=43+11*_lh+8:
             # 完整三列图例（底栏高度足够时）
             screen.blit(font_b.render("图例",True,(140,190,240)),(x0,y0))
             c1=x0; c2=x0+190; c3=x0+390
@@ -3297,14 +3609,15 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
             return
         # 紧凑流式图例（低底栏）：全部条目横排自动换行，一行一项不叠字
         groups=_legend_groups()
+        W=(wrapw if wrapw else WW-16)
         x=x0; y=y0; rh=_lh+2
         for gname,items,shape in groups:
             gw=font_b.size(gname)[0]+10
-            if x+gw>WW-16: x=x0; y+=rh
+            if x+gw>x0+W: x=x0; y+=rh
             screen.blit(font_b.render(gname,True,(140,175,215)),(x,y)); x+=gw
             for lab,col in items:
                 iw=14+font_s.size(lab)[0]+12
-                if x+iw>WW-16: x=x0; y+=rh
+                if x+iw>x0+W: x=x0; y+=rh
                 if shape=="dot":
                     pygame.draw.circle(screen,col,(x+4,y+6),4)
                     pygame.draw.circle(screen,PAL["ink"],(x+4,y+6),4,1)
@@ -3370,8 +3683,8 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
         lines=lines[:max(1,(MAP_H-28)//_lh)]     # 小视口截断，绝不画出地图区
         tw=min(MAP_W-16,max((font_s.size(l)[0] for l in lines),default=120)+16)
         th=len(lines)*_lh+12
-        _rounded(screen,(8,8,tw,th),(16,18,30),radius=8,outline=(110,120,150),ow=1,alpha=215)
-        pygame.draw.rect(screen,(245,200,90),(12,12,2,th-8),border_radius=1)
+        _rounded(screen,(8,8,tw,th),(30,35,52),radius=10,outline=(198,166,104),ow=1,alpha=190)
+        pygame.draw.rect(screen,(198,166,104),(12,12,2,th-8),border_radius=1)
         for i,l in enumerate(lines):
             col=(255,238,150) if l.startswith("◆") else ((150,190,250) if i==len(lines)-1 else COLORS["text"])
             screen.blit(font_s.render(l,True,col),(20,14+i*_lh))
@@ -3380,27 +3693,28 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
         nonlocal screen,panel_surf,panel_scroll,panel_content_h
         pw=PANEL_W
         # 面板画进离屏 surface：内容高于视口时滚轮滚动，不再溢出压到底部状态条。
-        need_h=max(MAP_H,panel_content_h+80)
+        need_h=max(MAP_H,panel_content_h+80)   # 画布保持够大（滚动用），卡片可见高度按内容裁切
         if panel_surf is None or panel_surf.get_width()!=pw or panel_surf.get_height()<need_h:
-            panel_surf=pygame.Surface((pw,need_h))
-        panel_surf.fill(PAL["panel"])
+            panel_surf=pygame.Surface((pw,need_h),pygame.SRCALPHA)
+        panel_surf.fill((24,28,42,176))
         _real_screen=screen; screen=panel_surf
         px=0
         _lhS=font_s.get_linesize(); _lhM=font.get_linesize(); _lhB=font_b.get_linesize()
         y=10
-        _rounded(screen,(px+8,y,pw-16,30),(36,40,66),radius=9,outline=(90,96,130),ow=1)
+        _rounded(screen,(px+8,y,pw-16,30),(30,35,52),radius=9,outline=(198,166,104),ow=1)
         screen.blit(font_t.render("Second Reality",True,PAL["gold"]),(px+18,y+6))
-        _sub="世界观控制台 · Anime 2.5D"
+        _sub="玩家数据 · Anime 2.5D"
         if pw-168>=font_s.size(_sub)[0]:
             screen.blit(font_s.render(_sub,True,(140,170,215)),(px+pw-8-font_s.size(_sub)[0],y+11))
-        y+=40
+        y+=36
         screen.blit(font.render(_fit_text("Tick %d · %s · 缩放%d%% · seed=%d"%(
             world._tick,"[暂停]" if paused else "%d tps"%speed,int(round(zoom*100)),seed),pw-20,font),
             True,PAL["text_dim"]),(px+10,y)); y+=_lhM+1
         if world.player:
             p=world.player
-            _rounded(screen,(px+8,y,pw-16,348),(44,40,28),radius=8,outline=PAL["gold"],ow=1)   # 加高：HP/寿命/魔力/主轨/魔力环/体能/成长线 7 项
-            _voc=("%s ·%s"%(p.vocation,voc.RARITY_NAMES.get(p.vocation_tier,"凡阶"))) if p.vocation else "未抽签"
+            _rounded(screen,(px+8,y,pw-16,366),(30,35,52),radius=12,outline=(198,166,104),ow=1,alpha=236)   # 悬浮卡：金边圆角（原神式）
+            _stars=voc.RARITY_STARS.get(p.vocation_tier,"★") if p.vocation else ""
+            _voc=("%s  %s"%(p.vocation,_stars)) if p.vocation else "未抽签"
             # 魔力特性不分级：不再显示稀有度后缀，只显示名称与效果
             _aff=((p.affinity+("｜"+p.affinity_text if p.affinity_text else ""))) if p.affinity else "未觉醒"
             _elm=p.element if p.element else "—"
@@ -3409,9 +3723,9 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
                 voc.RARITY_COLORS.get(p.vocation_tier,(225,232,248))),(px+16,y)); y+=18
             screen.blit(font_s.render(_fit_text("魔力特性：%s"%_aff,pw-32,font_s),True,(170,190,225)),(px+16,y)); y+=_lhS
             screen.blit(font_s.render("位阶：%s"%p.rank_title(),True,(255,238,150)),(px+16,y)); y+=_lhS
-            # —— 生存/成长显示（用户口径 2026-11-17）：HP+寿命倒计时 / 魔力池(上限随阶) /
-            #     主轨(魔核强度) / 魔力环(剑士位阶) / 体能(锁定) + 淬体·冥想·呼吸·炼化 ——
-            _lifespan=p.LIFESPAN_BY_RANK.get(p.magic_rank,100)
+            # —— 生存/成长显示（三线并行·用户口径 2026-11-18）：HP+寿命倒计时(随最高线阶) /
+            #     魔力池(随魔核阶) / 魔核强度 / 魔力环 / 体能（各自独立阶位）+ 冥想·呼吸·炼化 ——
+            _lifespan=p.LIFESPAN_BY_RANK.get(max(p.magic_rank,p.sword_rank,p.body_rank),100)
             _rem=max(0,_lifespan-p.age)
             _hp_col=(150,255,190) if p.hp>50 else ((255,200,90) if p.hp>25 else (255,120,110))
             screen.blit(font_s.render("HP %.0f/100   寿命余 %d 年%s"%(
@@ -3419,37 +3733,25 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
             draw_need_bar(px+16,y+13,p.hp,pw-32,h=6); y+=26
             screen.blit(font_s.render("魔力池 %.0f/%.0f"%(p.mana,p.mana_max()),True,(150,190,250)),(px+16,y))
             draw_need_bar(px+16,y+13,100.0*p.mana/max(1.0,p.mana_max()),pw-32,h=6); y+=26
-            _nx=p.RANK_XP[p.magic_rank] if p.magic_rank<10 else 0
-            _pv=p.RANK_XP[p.magic_rank-1]
-            _frac=100.0 if p.magic_rank>=10 else 100.0*(p.magic_xp-_pv)/max(1.0,_nx-_pv)
-            screen.blit(font_s.render("主轨(魔核强度) %d阶%s  XP %.0f/%s"%(
-                p.magic_rank,p.MAGIC_TITLES[p.magic_rank],p.magic_xp,
-                str(_nx) if p.magic_rank<10 else "MAX"),True,(255,238,150)),(px+16,y))
-            draw_need_bar(px+16,y+13,min(100.0,_frac),pw-32,h=6); y+=26
-            if p.route=="sword":                       # 魔力环 = 剑士位阶（呼吸法所养）
-                _sx=p.RANK_XP[p.sword_rank] if p.sword_rank<10 else 0
-                _sp=p.RANK_XP[p.sword_rank-1]
-                _sf=100.0 if p.sword_rank>=10 else 100.0*(p.sword_xp-_sp)/max(1.0,_sx-_sp)
-                screen.blit(font_s.render("魔力环 %d阶%s  XP %.0f/%s"%(
-                    p.sword_rank,p.SWORD_TITLES[p.sword_rank],p.sword_xp,
-                    str(_sx) if p.sword_rank<10 else "MAX"),True,(200,160,255)),(px+16,y))
-                draw_need_bar(px+16,y+13,min(100.0,_sf),pw-32,h=6); y+=26
-            screen.blit(font_s.render("体能(锁定·精血炼化) %.0f"%p.body_xp,True,(168,178,198)),(px+16,y))
-            draw_need_bar(px+16,y+13,min(100.0,p.body_xp/120.0*100),pw-32,h=6); y+=18
-            _gl="成长线：冥想%s 呼吸%s 炼化%s（2 阶解锁第二线）"%(
-                "✓" if p.can_meditate() else "✕",
-                "✓" if p.can_breathe() else "✕",
-                "✓" if p.can_refine() else "✕")
-            screen.blit(font_s.render(_gl,True,(168,178,198)),(px+16,y)); y+=_lhS
+            def _track_line(lab,col,rank,xp,titles):
+                nonlocal y
+                _nx=p.RANK_XP[rank] if rank<10 else 0
+                _pv=p.RANK_XP[rank-1]
+                _frac=100.0 if rank>=10 else 100.0*(xp-_pv)/max(1.0,_nx-_pv)
+                screen.blit(font_s.render("%s %d阶%s  XP %.0f/%s"%(lab,rank,titles[rank],xp,
+                    str(_nx) if rank<10 else "MAX"),True,col),(px+16,y))
+                draw_need_bar(px+16,y+13,min(100.0,_frac),pw-32,h=6); y+=26
+            _track_line("魔核强度",(255,238,150),p.magic_rank,p.magic_xp,p.MAGIC_TITLES)
+            _track_line("魔力环",(200,160,255),p.sword_rank,p.sword_xp,p.SWORD_TITLES)
+            _track_line("体能",(255,180,140),p.body_rank,p.body_xp,p.BODY_TITLES)
             _btn_rects.clear(); _bx=px+16
-            for _bid,_blab,_bon in (("cuit","淬体(K)",p.body_xp>0),
-                                    ("meditate","冥想(Y)",p.route=="magic"),
-                                    ("breathe","呼吸(O)",p.route=="sword"),
-                                    ("refine","炼化(J)",True)):
+            for _bid,_blab in (("meditate","冥想(Y)"),
+                               ("breathe","呼吸(O)"),
+                               ("refine","炼化(J)")):
                 _r=(_bx,y,72,15)
                 _btn_rects[_bid]=_r
-                _rounded(screen,_r,(70,76,110) if _bon else (40,44,66),radius=6,outline=(100,108,150),ow=1)
-                screen.blit(font_s.render(_blab,True,(255,220,140) if _bon else (118,126,155)),(_r[0]+7,_r[1]+1))
+                _rounded(screen,_r,(70,76,110),radius=6,outline=(100,108,150),ow=1)
+                screen.blit(font_s.render(_blab,True,(255,220,140)),(_r[0]+7,_r[1]+1))
                 _bx+=76
             if p.meditate_left>0 or p.breathe_left>0:
                 screen.blit(font_s.render("修炼中：冥想 %d tick · 呼吸法 %d tick"%(
@@ -3461,44 +3763,21 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
             inv_str=str({RES_LABELS.get(k,k):v for k,v in p.inventory.items()}) if p.inventory else "无"
             screen.blit(font_s.render(_fit_text("背包: "+inv_str,pw-20,font_s),True,PAL["text_dim"]),(px+10,y)); y+=_lhS
             if p.owned_buildings: screen.blit(font_s.render("资产: %d 处房产"%len(p.owned_buildings),True,(255,220,100)),(px+10,y)); y+=_lhS
-        s=world.get_stats()
-        def chip(x,cy,lab,val,accent):
-            w=82
-            _rounded(screen,(x,cy,w,22),(30,34,56),radius=6)
-            screen.blit(font_s.render(lab,True,(130,150,185)),(x+6,cy+3))
-            vtxt=font_b.render(str(val),True,accent)
-            screen.blit(vtxt,(x+w-6-vtxt.get_width(),cy+2))
-        chip(px+10,y,"人口",s["alive"],(120,230,255)); chip(px+100,y,"死亡",s["dead"],(200,140,140))
-        y+=28
-        chip(px+10,y,"出生",s["births"],(140,255,190)); chip(px+100,y,"违规",s["violations"],(255,150,120))
-        y+=32
-        screen.blit(font.render(_fit_text("财富: %.0f 总 / %.1f 均"%(s["total_wealth"],s["avg_wealth"]),pw-20,font),True,PAL["text"]),(px+10,y)); y+=_lhM
-        screen.blit(font.render(_fit_text("货币: %.0f  通胀: %.4f"%(s["money_supply"],s["inflation_rate"]),pw-20,font),True,PAL["text"]),(px+10,y)); y+=_lhM
-        screen.blit(font.render(_fit_text("交易: %d  创造: %.0f"%(s["total_trades"],s["wealth_created"]),pw-20,font),True,PAL["text"]),(px+10,y)); y+=_lhM
-        screen.blit(font.render(_fit_text("知识: %.1f  创造: %.1f"%(s["avg_knowledge"],s["avg_creativity"]),pw-20,font),True,PAL["text"]),(px+10,y)); y+=_lhM+2
-        _rounded(screen,(px+8,y,pw-16,96),(24,27,46),radius=8,outline=(60,66,96),ow=1)
-        screen.blit(font_b.render("五层需求（均值）",True,(140,190,240)),(px+16,y+5)); y+=22
-        for i,n in enumerate(FIVE_LAYER_NEEDS):
-            screen.blit(font_s.render(NEED_LABELS_CN[i],True,PAL["text"]),(px+16,y))
-            draw_need_bar(px+52,y,s["avg_needs"][n],pw-78); y+=_lhS
-        y+=6
-        screen.blit(font_b.render("实时曲线（各自归一化）",True,(140,190,240)),(px+10,y)); y+=_lhB
-        draw_chart_legend(px+10,y,[(hist["pop"],COLORS["curve_pop"],"人口"),
-            (hist["gini"],COLORS["curve_gini"],"基尼")]); y+=_lhS
-        draw_chart(px+10,y,pw-20,56,[(hist["pop"],COLORS["curve_pop"],"人口"),
-            (hist["gini"],COLORS["curve_gini"],"基尼")]); y+=60
-        draw_chart_legend(px+10,y,[(hist["need"],COLORS["curve_need"],"需求"),
-            (hist["money"],COLORS["curve_money"],"货币")]); y+=_lhS
-        draw_chart(px+10,y,pw-20,56,[(hist["need"],COLORS["curve_need"],"需求"),
-            (hist["money"],COLORS["curve_money"],"货币")]); y+=60
-        # 事件流：行距=字体真实行高（旧 y+=10 小于行高导致文字重叠），按像素宽截断防溢出。
+            # 玩家立绘卡：独立成卡（不挤进数值卡，避免遮挡坐标/背包等行）
+            _thumb=_player_thumb(getattr(p,"gender","male"),56,84)
+            if _thumb is not None:
+                _tw2=_thumb.get_width(); _th2=_thumb.get_height()
+                _rounded(screen,(px+8,y,pw-16,_th2+26),(30,35,52),radius=12,
+                         outline=(198,166,104),ow=1,alpha=236)
+                screen.blit(_thumb,(px+14,y+6))
+                _gn="男" if getattr(p,"gender","male")=="male" else "女"
+                screen.blit(font_b.render("你的角色 · %s"%_gn,True,PAL["gold"]),(px+14+_tw2+10,y+8))
+                screen.blit(font_s.render("立绘随性别切换",True,(150,168,200)),
+                            (px+14+_tw2+10,y+28))
+                y+=_th2+32
+        # ---- 世界状态不再展示（用户口径 2026-11-18）：人口/死亡/出生/违规/财富/
+        #      货币/五层需求均值/实时曲线/事件流全部移除，玩家不可见；面板只承载玩家数据。 ----
         _lh=font_s.get_linesize()
-        _lines=list(feed)[-6:]
-        _rounded(screen,(px+8,y,pw-16,22+len(_lines)*_lh+6),(24,27,46),radius=8,outline=(60,66,96),ow=1)
-        screen.blit(font_b.render("事件流",True,(140,190,240)),(px+16,y+4)); y+=22
-        for line in _lines:
-            screen.blit(font_s.render(_fit_text(line,pw-32,font_s),True,(150,168,200)),(px+16,y)); y+=_lh
-        y+=6
         if selected:
             a=selected
             _rounded(screen,(px+8,y,pw-16,52),(40,36,60),radius=8,outline=(120,110,80),ow=1)
@@ -3538,25 +3817,40 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
         screen=_real_screen
         max_scroll=max(0,panel_content_h-MAP_H)
         panel_scroll=max(0,min(panel_scroll,max_scroll))
-        screen.blit(panel_surf,(MAP_W,0),(0,panel_scroll,pw,min(MAP_H,panel_surf.get_height()-panel_scroll)))
-        pygame.draw.rect(screen,PAL["panel_2"],(MAP_W,0,4,MAP_H))
-        pygame.draw.rect(screen,PAL["gold"],(MAP_W,0,2,MAP_H))
+        _ph=max(60,min(WH-24,panel_content_h))          # 卡片可见高度=内容高度（原神式悬浮卡，不撑整屏黑柱）
+        screen.blit(panel_surf,(WW-pw-12,12),(0,panel_scroll,pw,min(_ph,panel_surf.get_height()-panel_scroll)))
+        pygame.draw.rect(screen,(198,166,104),(WW-pw-14,10,pw+4,_ph+4),1,border_radius=12)
+        _floating_rects.append((WW-pw-12,12,pw,_ph))
         if max_scroll>0:                       # 自定义滚动条（金色拇指，与面板同色系）
             _th=max(28,int(MAP_H*MAP_H/float(panel_content_h)))
             _ty=int((MAP_H-_th)*(panel_scroll/float(max_scroll)))
             pygame.draw.rect(screen,(30,34,56),(WW-7,0,5,MAP_H),border_radius=2)
             pygame.draw.rect(screen,PAL["gold"],(WW-7,_ty,5,_th),border_radius=2)
-        # ---- 底部状态条（高度随窗口分档；图例在低档位切紧凑流式） ----
-        pygame.draw.rect(screen,PAL["panel_2"],(0,MAP_H-2,WW,2))
-        hy=MAP_H+5
-        _help="方向键移动 | 左键采集/选人 | 拖拽平移 | 滚轮缩放 Z/X 0复位 | HOME 回到角色 | F11 全屏 | E交易 C创作 G赠予 L遗产 U剧情 | Q建造 B切换 | TAB目标 SPACE暂停 R重置"
-        screen.blit(font_s.render(_fit_text(_help,WW-20,font_s),True,(150,150,170)),(10,hy))
-        draw_legend(10,hy+18)
+        # ---- 底部图例条已移除（用户口径）：图例与键位说明改由 H 帮助弹窗承载 ----
+
+    def _walk_toward(gx,gy):
+        """拖拽走位：朝目标格直线插值前进（不是曼哈顿折线）。
+        方向交给 apply_move_input → move()，所以修炼中（move() 自行拒绝）不会被绕过；
+        剩余距离不足一步时按剩余距离收步，避免一步跨过目标来回抖。"""
+        nonlocal player_move_target
+        dx=float(gx)-player.fx; dy=float(gy)-player.fy
+        d=math.hypot(dx,dy)
+        if d<=0.5:
+            player_move_target=None            # 到达目标：清除目标，停下
+            return False
+        _sp=player.speed
+        try:
+            if d<_sp: player.speed=d            # 收步：最后一步只走剩余距离
+            return apply_move_input(player,dx,dy,world.size)
+        finally:
+            player.speed=_sp
 
     def _do_click(pos):
         """点击地图：选人 / 采集 / 交易 / 建造。pos 是窗口坐标。"""
         nonlocal selected,click_fx
-        if pos[0]>=MAP_W or pos[1]>=MAP_H: return     # 面板/状态条上的点击不落到地图
+        if pos[0]>=MAP_W or pos[1]>=MAP_H: return     # 地图视口外的点击不落到地图
+        for _r in _floating_rects:                    # 悬浮 HUD（右侧面板/底部卡）上的点击不落到地图
+            if pygame.Rect(_r).collidepoint(pos): return
         _wmx,_wmy=_s2w(pos[0],pos[1])
         g=screen_to_grid(_wmx,_wmy)
         if not g: return
@@ -3587,7 +3881,7 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
     # —— 交互键（坎公式：一个 E 键管上下文交互）——
     def _nearest_trade_npc(radius=None):
         if radius is None:
-            radius=2.5+player.vocation_effects.get("trade_radius",0.0)   # 空间/行商/向导
+            radius=2.5*(1.0+player.vocation_effects.get("trade_radius",0.0))   # 交互半径（基准 2.5 格，职阶按百分比加成）
         best=None
         for a in world.agents:
             if a.alive and a.inventory:
@@ -3724,8 +4018,8 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
         settings["goals"]=show_goals; save_settings(settings)
     def _act_home(): _center_on_player()
     def _act_fit():
-        nonlocal zoom,zoom_auto
-        zoom_auto=True; zoom=_fit_zoom(); _center_on_player()
+        nonlocal zoom,zoom_auto,cam_hold
+        zoom_auto=True; zoom=_fit_zoom(); cam_hold=False; _center_on_player()
     def _act_zoom_out(): _zoom_at(zoom/1.18,MAP_W/2.0,MAP_H/2.0)
     def _act_zoom_in(): _zoom_at(zoom*1.18,MAP_W/2.0,MAP_H/2.0)
     def _act_interact(): _open_context_menu()
@@ -3745,23 +4039,12 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
         build_type=bt_list[(bi+1)%len(bt_list)]
     def _act_trademode():
         player.action_mode="trade" if player.action_mode!="trade" else "observe"
-    def _act_cuit():
-        _amt=player.cuit()
-        if _amt>0:
-            feed.append("淬体：体能 %.0f → 主轨"%_amt)
-            spawn_fx(int(round(player.fx)),int(round(player.fy)),"✦",(255,200,120))
-        else:
-            feed.append("体能条为空，无需淬体")
     def _act_meditate():
-        if player.route!="magic":
-            feed.append("冥想法是法师的魔核修炼法（剑士请用呼吸法）"); return
         if player.start_meditate():
             feed.append("冥想开始：吸收大气魔力蕴养魔核（%d tick）"%player.MEDITATE_TICKS)
         else:
             feed.append("冥想进行中，暂不能再次入定")
     def _act_breathe():
-        if player.route!="sword":
-            feed.append("呼吸法是剑士的魔力环修炼法（法师请用冥想）"); return
         if player.start_breathe():
             feed.append("呼吸法开始：用魔力蕴养心脏（%d tick）"%player.BREATHE_TICKS)
         else:
@@ -3769,17 +4052,25 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
     def _act_refine():
         _n,_a=player.refine()
         if _n:
-            feed.append("炼化 %s：体质改造 体能 +%.0f（淬体可转入主轨）"%(_n,_a))
+            feed.append("炼化 %s：体质改造 体能 +%.0f"%(_n,_a))
             spawn_fx(int(round(player.fx)),int(round(player.fy)),"❂",(230,120,110))
         else:
             feed.append("背包里没有魔兽精血/龙血")
+    def _act_panel_toggle():
+        """星标：展开/收起右侧统计面板（默认收起，画面不挡视野）。"""
+        nonlocal panel_open
+        panel_open=not panel_open
+        settings["panel_open"]=panel_open; save_settings(settings)
+        feed.append("统计面板：%s"%("展开" if panel_open else "收起"))
+
     def _act_cam_free():
-        nonlocal cam_free
-        cam_free=not cam_free
+        nonlocal cam_free,cam_hold
+        cam_free=not cam_free; cam_hold=False
         feed.append("自由镜头：%s"%("开（解除跟随）" if cam_free else "关（恢复跟随）"))
 
-    _btn_act={"cuit":_act_cuit,"meditate":_act_meditate,
-              "breathe":_act_breathe,"refine":_act_refine}   # 玩家卡按钮 → 动作
+    _btn_act={"meditate":_act_meditate,
+              "breathe":_act_breathe,"refine":_act_refine,
+              "panel_toggle":_act_panel_toggle}   # 玩家卡按钮 → 动作
 
     KEYBINDS=[  # (action_id, 键标签, pygame 键|None, 说明, 类别, 动作)
         ("move","WASD/方向键",None,"移动（长按）","基础",None),
@@ -3807,9 +4098,8 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
         ("story","U",pygame.K_u,"剧情菜单","交互",_act_story),
         ("build","Q",pygame.K_q,"建造模式开关","交互",_act_build),
         ("buildtype","B",pygame.K_b,"建造类型切换（建造模式中）","交互",_act_buildtype),
-        ("cuit","K",pygame.K_k,"淬体（体能→主轨）","交互",_act_cuit),
-        ("meditate","Y",pygame.K_y,"冥想（法师·蕴养魔核，占时）","交互",_act_meditate),
-        ("breathe","O",pygame.K_o,"呼吸法（剑士·蕴养心脏，耗魔力）","交互",_act_breathe),
+        ("meditate","Y",pygame.K_y,"冥想（蕴养魔核，占时）","交互",_act_meditate),
+        ("breathe","O",pygame.K_o,"呼吸法（蕴养心脏，耗魔力）","交互",_act_breathe),
         ("refine","J",pygame.K_j,"炼化精血（改造体质→体能）","交互",_act_refine),
         ("cam_free","M",pygame.K_m,"自由镜头（解除/恢复跟随）","视角",_act_cam_free),
         ("trademode","T",pygame.K_t,"交易模式切换","交互",_act_trademode),
@@ -3855,7 +4145,7 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
         if abs(_dx)>2 or abs(_dy)>2: return a.fx,a.fy
         return pv[0]+_dx*render_frac, pv[1]+_dy*render_frac
     def _help_btn_rect():
-        return pygame.Rect(MAP_W-110,10,100,26)
+        return pygame.Rect(WW-152,16,100,26)
     def _help_dlg_rect():
         w,h=520,470
         return pygame.Rect(max(0,(MAP_W-w)//2),max(0,(MAP_H-h)//2-16),w,h)
@@ -3899,6 +4189,82 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
             screen.blit(font_s.render(t,True,
                 (255,170,150) if _bad else (255,214,130)),(x+13,y+4))
             x+=w+10
+    def draw_player_status_bar():
+        """地图下方常驻状态条（三线并行·圆环徽章式·用户口径 2026-11-18）：
+        左区 HP/魔力池=图标+大号数值+渐变加粗条；右区三线=阶位大数字嵌 XP 进度圆环
+        （原神圣遗物风）。数值口径与右侧面板 draw_stats 完全一致，面板完整版保留不动。"""
+        p=world.player
+        if p is None: return
+        bar_h=76
+        bx=12; by=WH-bar_h-12
+        bw=WW-24-((PANEL_W+20) if panel_open else 0)
+        _rounded(screen,(bx,by,bw,bar_h),(24,28,42),radius=10,outline=(198,166,104),ow=1,alpha=210)
+        _floating_rects.append((bx,by,bw,bar_h))
+        pad=16
+        lw=int((bw-pad*2)*0.18)                       # 左区单块宽（HP/魔力池，两块合计 36%）
+        gw2=int((bw-pad*2)*0.58/3)                    # 右区单线宽（三线合计 58%）
+        def _grad_bar(x,y,w,h,col,frac):
+            """主题色渐变进度条：主题色填充 + 右半暗化 + 上高光。"""
+            _rounded(screen,(x-1,y-1,w+2,h+2),PAL["ink"],radius=int(h/2)+2)
+            _rounded(screen,(x,y,w,h),(44,48,70),radius=int(h/2))
+            _bw=int(w*max(0.0,min(1.0,frac)))
+            if _bw>2:
+                _rounded(screen,(x,y,_bw,h),col,radius=int(h/2))
+                for _cw,_al in ((0.60,150),(0.25,110)):   # 右侧两级暗化→渐变阶梯
+                    _half=max(1,int(_bw*_cw))
+                    _sh=pygame.Surface((_half,h),pygame.SRCALPHA)
+                    _sh.fill((16,18,30,_al))
+                    screen.blit(_sh,(x+_bw-_half,y))
+                _rounded(screen,(x+1,y+1,max(1,_bw-2),max(1,int(h*0.45))),
+                         _lerp_color(col,(255,255,255),0.40),radius=max(2,int(h*0.22)))
+        def _ring(cx,cy,r,frac,col,rank):
+            """阶位徽章圆环：底盘+底环+进度弧（顶部起顺时针）+内亮细弧+环心大字阶位。"""
+            _rc=pygame.Rect(cx-r,cy-r,r*2,r*2)
+            pygame.draw.circle(screen,(40,44,66),(cx,cy),r+2)
+            pygame.draw.arc(screen,(74,79,112),_rc,0,2*math.pi,4)
+            _fr=max(0.0,min(1.0,frac))
+            if _fr>0.02:
+                pygame.draw.arc(screen,col,_rc,3*math.pi/2,3*math.pi/2+2*math.pi*_fr,4)
+                pygame.draw.arc(screen,_lerp_color(col,(255,255,255),0.5),
+                    pygame.Rect(cx-r+3,cy-r+3,(r-3)*2,(r-3)*2),
+                    3*math.pi/2,3*math.pi/2+2*math.pi*_fr,1)
+            _num=font_b.render(str(rank),True,(245,248,255))
+            screen.blit(_num,(cx-_num.get_width()//2,cy-_num.get_height()//2))
+        def _vital(idx,icon,icol,txt,col,frac):
+            x=bx+pad+idx*(lw+14)
+            screen.blit(font_b.render(icon,True,(20,22,36)),(x+1,by+11))   # 图标描边
+            screen.blit(font_b.render(icon,True,icol),(x,by+10))
+            _vt=font_b.render(_fit_text(txt,lw-34,font_b),True,col)
+            screen.blit(_vt,(x+22,by+10))
+            _grad_bar(x,by+32,lw-14,10,col,frac)
+        def _track(idx,lab,col,rank,xp,titles):
+            x=bx+pad+2*(lw+14)+idx*gw2
+            _nx=p.RANK_XP[rank] if rank<10 else 0
+            _pv=p.RANK_XP[rank-1]
+            _f=1.0 if rank>=10 else (xp-_pv)/max(1.0,_nx-_pv)
+            _ring(x+22,by+40,17,_f,col,rank)
+            _tl=font_s.render(_fit_text(lab,gw2-46,font_s),True,col)
+            screen.blit(_tl,(x+46,by+22))
+            _tt=font_s.render(_fit_text(titles[rank]+("·MAX" if rank>=10 else ""),
+                gw2-46,font_s),True,(150,168,200))
+            screen.blit(_tt,(x+46,by+40))
+        _hp_col=(150,255,190) if p.hp>50 else ((255,200,90) if p.hp>25 else (255,120,110))
+        _vital(0,"♥",(255,80,100),"%.0f/100"%p.hp,_hp_col,p.hp/100.0)
+        _vital(1,"✧",(170,205,255),"%.0f/%.0f"%(p.mana,p.mana_max()),(160,200,255),
+            p.mana/max(1.0,p.mana_max()))
+        _track(0,"魔核",(255,238,150),p.magic_rank,p.magic_xp,p.MAGIC_TITLES)
+        _track(1,"魔环",(200,160,255),p.sword_rank,p.sword_xp,p.SWORD_TITLES)
+        _track(2,"体能",(255,180,140),p.body_rank,p.body_xp,p.BODY_TITLES)
+    def draw_feed_line():
+        """玩家操作反馈（地图左下角·底部状态条上方）：只显示玩家动作消息，
+        按「t数字」前缀过滤世界事件（用户口径 2026-11-18：世界状态不给玩家看）。"""
+        _msgs=[m for m in feed if not (m.startswith("t") and len(m)>1 and m[1].isdigit())]
+        if not _msgs: return
+        t=_msgs[-1]
+        w=font_s.size(t)[0]+18
+        y0=WH-76-12-26
+        _rounded(screen,(12,y0,w,22),(24,28,42),radius=7,outline=(90,100,140),ow=1,alpha=200)
+        screen.blit(font_s.render(_fit_text(t,WW-40,font_s),True,(200,214,235)),(21,y0+4))
     def draw_help_button():
         r=_help_btn_rect()
         _rounded(screen,r,(70,76,110) if help_dialog else (40,44,66),
@@ -3934,6 +4300,7 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
             rows=[(lab,desc) for a,lab,k,desc,c,h in KEYBINDS]
             rows.append(("鼠标","点击采集 · 拖拽平移 · 滚轮缩放"))
             rows.append(("面板滚轮","滚动右栏"))
+            rows.append(("星标","展开/收起右侧统计面板"))
             _yb=r.y+50; _colw=(r.w-40)//2
             for i,(k,d) in enumerate(rows):
                 cx=r.x+20+(i//13)*_colw
@@ -3942,6 +4309,9 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
                 _draw_key_chip(cx,yy,k)
                 screen.blit(font_s.render(_fit_text(d,_colw-54,font_s),True,PAL["text"]),
                             (cx+54,yy+5))
+            _lg="图例：状态/资源=圆点 · 建筑=方块 · 事件 *出生 +结婚 $交易 x死亡 !危机 · 代际=发色"
+            screen.blit(font_s.render(_fit_text(_lg,r.w-40,font_s),True,PAL["text_dim"]),
+                        (r.x+20,r.bottom-24))
         else:
             screen.blit(font_s.render("点击即时生效并保存",True,PAL["text_dim"]),
                         (r.x+250,r.y+18))
@@ -4150,6 +4520,22 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
         ox,oy=_view_off()
         return ((mx-ox)/zoom+cam_x,(my-oy)/zoom+cam_y)
 
+    def _player_hit(mx,my):
+        """鼠标是否命中玩家精灵（窗口坐标）。
+        以「脚下格中心」为锚点向上留出身体高度，命中半径 18 世界像素按 zoom 折算
+        成屏幕像素（下限 10px），保证缩得再小也点得到玩家。"""
+        if player is None: return False
+        px=OX+player.fx*CELL+CELL//2
+        py=OY+player.fy*CELL+CELL//2
+        ox,oy=_view_off()
+        ax=(px-cam_x)*zoom+ox; ay=(py-cam_y)*zoom+oy
+        bx=ax; by=ay-30.0*zoom               # 头顶（身体高度）
+        vx,vy=bx-ax,by-ay
+        qx,qy=mx-ax,my-ay
+        l2=vx*vx+vy*vy
+        t=0.0 if l2<=1e-9 else max(0.0,min(1.0,(qx*vx+qy*vy)/l2))
+        return math.hypot(qx-vx*t,qy-vy*t)<=max(10.0,18.0*zoom)
+
     def _clamp_cam():
         nonlocal cam_x,cam_y
         vw=MAP_W/zoom; vh=MAP_H/zoom
@@ -4184,11 +4570,33 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
         cam_x=px-MAP_W/(2.0*zoom); cam_y=py-MAP_H/(2.0*zoom)
         _clamp_cam()
 
+    def draw_panel_toggle():
+        """右上角星标（🌟）：点它展开/收起玩家数据视窗（默认收起，不挡视野）。"""
+        _screen_btns.clear()
+        b=pygame.Rect(WW-42,12,30,30)
+        _g=pygame.Surface((WW,WH),pygame.SRCALPHA)
+        pygame.draw.circle(_g,(255,210,90,58),b.center,17)
+        screen.blit(_g,(0,0))
+        cx,cy=b.center; pts=[]
+        for i in range(10):
+            ang=-math.pi/2+i*math.pi/5
+            rad=11.0 if i%2==0 else 4.4
+            pts.append((cx+rad*math.cos(ang),cy+rad*math.sin(ang)))
+        pygame.draw.polygon(screen,(255,214,120),pts)
+        pygame.draw.polygon(screen,(255,246,206),pts,1)
+
+        _screen_btns["panel_toggle"]=(b.x,b.y,b.w,b.h)
+
     def render_frame(with_tooltip=False):
         nonlocal screen
+        _floating_rects.clear()
         if _view.size!=(WW,WH): relayout()
         screen=world_surf
-        draw_world()
+        # 可视裁剪区：先算 rect，draw_world 只重绘这块（整幅 blit 的旧路径已去掉）
+        vw=min(float(WMAP_W),MAP_W/zoom); vh=min(float(WMAP_H),MAP_H/zoom)
+        sx=max(0,min(WMAP_W-int(vw),int(cam_x))); sy=max(0,min(WMAP_H-int(vh),int(cam_y)))
+        cw=max(1,min(int(vw),WMAP_W-sx)); ch=max(1,min(int(vh),WMAP_H-sy))
+        draw_world((sx,sy,cw,ch))
         _hx,_hy=pygame.mouse.get_pos()          # 鼠标下的地块高亮，告诉用户地图可点可拖
         if _hx<MAP_W and _hy<MAP_H:
             _wmx,_wmy=_s2w(_hx,_hy)
@@ -4207,9 +4615,6 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
         screen.fill((8,10,16))
         # 按缩放比重绘地块：从世界画布取可视裁剪区，缩放到视口尺寸。
         # zoom<1 用 smoothscale（缩小平滑）；zoom>1 用最近邻（放大保像素感）；zoom=1 直 blit。
-        vw=min(float(WMAP_W),MAP_W/zoom); vh=min(float(WMAP_H),MAP_H/zoom)
-        sx=max(0,min(WMAP_W-int(vw),int(cam_x))); sy=max(0,min(WMAP_H-int(vh),int(cam_y)))
-        cw=max(1,min(int(vw),WMAP_W-sx)); ch=max(1,min(int(vh),WMAP_H-sy))
         dw=max(1,min(MAP_W,int(round(cw*zoom)))); dh=max(1,min(MAP_H,int(round(ch*zoom))))
         ox,oy=_view_off()
         if abs(zoom-1.0)<1e-6:
@@ -4224,29 +4629,43 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
             _scaled=(pygame.transform.smoothscale(_crop,(dw,dh)) if zoom*_f<1.0
                      else pygame.transform.scale(_crop,(dw,dh)))
             screen.blit(_scaled,(int(ox),int(oy)))
-        draw_stats(); draw_goal_panel(); draw_story_menu()
+        draw_player_status_bar()
+        draw_feed_line()
+        if panel_open: draw_stats()
+        draw_panel_toggle()
+        draw_goal_panel(); draw_story_menu()
         if with_tooltip: draw_tooltip()
         draw_event_banner(); draw_help_button(); draw_help_dialog(); draw_context_menu()
         _view.present()
 
     _center_on_player()
 
-    if screenshot:
+    if screenshot or map_shot:
         _seng=getattr(world,"story_engine",None)
-        if _seng is not None and auto_story:
+        if screenshot and _seng is not None and auto_story:
             _ok,_msg=story_mod.story_join(world,_seng.offers()[0])
             print("[auto-story] %s"%_msg)          # 验收注入：自动入线
         for _ in range(max_ticks or 600):
             note_events(world.tick()); sample_history()
         for _ in range(8): sample_history()
         del fx[:-8]
-        if _seng is not None and auto_story:
+        if screenshot and _seng is not None and auto_story:
             _story_open()                          # 验收注入：打开剧情菜单
-        render_frame()
-        if os.environ.get("SRDEMO_DUMP"):
-            pygame.image.save(_view.screen,os.environ["SRDEMO_DUMP"])
-        pygame.image.save(_view.screen,screenshot)
-        print("Screenshot saved: %s (tick=%d)"%(screenshot,world._tick))
+        if screenshot:
+            render_frame()
+            if os.environ.get("SRDEMO_DUMP"):
+                pygame.image.save(_view.screen,os.environ["SRDEMO_DUMP"])
+            pygame.image.save(_view.screen,screenshot)
+            print("Screenshot saved: %s (tick=%d)"%(screenshot,world._tick))
+        if map_shot:
+            # 无 HUD 整图导出：把整幅世界（海/岛/地形/道路/建筑/资源/居民/玩家）
+            # 按 1:1 画进 world_surf 全幅，再单独存盘——不碰 _view.screen，
+            # 故属性面板/图例/事件横幅/故事菜单/tooltip/鼠标悬停高亮一律不进来。
+            screen=world_surf
+            draw_world((0,0,WMAP_W,WMAP_H))       # 全幅 rect：与 zoom/相机无关
+            screen=_view.screen
+            pygame.image.save(world_surf,map_shot)
+            print("Map shot saved: %s (tick=%d, %dx%d)"%(map_shot,world._tick,WMAP_W,WMAP_H))
         pygame.quit(); return world
 
     while running:
@@ -4317,24 +4736,44 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
                     if ctx_menu is not None and _ctx_ui_hit(*ev.pos): continue
                     if _help_ui_hit(*ev.pos): continue   # 弹窗 UI 吞掉点击（不进拖拽）
                 _btn_hit=False
-                if ev.button==1 and _btn_rects:            # 玩家卡按钮（面板局部坐标换算）
+                if ev.button==1 and _screen_btns:          # 屏幕坐标按钮（星标·修复点击无效）
+                    for _bid,_r in list(_screen_btns.items()):
+                        if pygame.Rect(_r).collidepoint(ev.pos):
+                            _btn_act.get(_bid,lambda:None)(); _btn_hit=True; break
+                if ev.button==1 and not _btn_hit and _btn_rects:   # 玩家卡按钮（面板局部坐标换算）
                     _lx,_ly=ev.pos[0]-MAP_W,ev.pos[1]+panel_scroll
                     for _bid,_r in list(_btn_rects.items()):
                         if _lx>=0 and pygame.Rect(_r).collidepoint(_lx,_ly):
                             _btn_act.get(_bid,lambda:None)(); _btn_hit=True; break
                 if _btn_hit: continue
-                drag=[ev.pos[0],ev.pos[1],cam_x,cam_y,ev.button,False]
+                if any(pygame.Rect(_r).collidepoint(ev.pos) for _r in _floating_rects): continue
+                if ev.button==1 and _player_hit(*ev.pos):
+                    drag_mode="player"               # 命中玩家 → 拖拽走位（不动相机）
+                else:
+                    drag_mode="cam"                  # 其余一律相机平移（右/中键永不触发走位）
+                drag=[ev.pos[0],ev.pos[1],cam_x,cam_y,ev.button,False,drag_mode]
             elif ev.type==pygame.MOUSEBUTTONUP and ev.button in (1,2,3):
                 if drag is not None and drag[4]==1 and not drag[5]:
                     _do_click(ev.pos)                  # 没拖动过 → 当作一次点击
+                elif drag is not None and drag[5]:
+                    if drag[4]==1 and drag[6]=="player":
+                        player_move_target=_drag_target  # 拖玩家松手 → 记录走位目标（不驻留相机）
+                    else:
+                        cam_hold=True                      # 真拖动过 → 松手停镜，不弹回玩家
+                        cam_hold_pos=(player.fx,player.fy)
                 drag=None
+                _drag_target=None
             elif ev.type==pygame.MOUSEMOTION and drag is not None:
                 _dx=ev.pos[0]-drag[0]; _dy=ev.pos[1]-drag[1]
                 if not drag[5] and (abs(_dx)>4 or abs(_dy)>4):
                     drag[5]=True                       # 超过阈值才算拖拽，不吞掉正常点击
                 if drag[5]:
-                    cam_x=drag[2]-_dx/zoom; cam_y=drag[3]-_dy/zoom
-                    _clamp_cam()
+                    if drag[6]=="player":
+                        _wx,_wy=_s2w(ev.pos[0],ev.pos[1])   # 拖玩家：实时更新目标格
+                        _drag_target=screen_to_grid(_wx,_wy)
+                    else:
+                        cam_x=drag[2]-_dx/zoom; cam_y=drag[3]-_dy/zoom
+                        _clamp_cam()
         keys=pygame.key.get_pressed()
         dx=((1 if keys[pygame.K_RIGHT] or keys[pygame.K_d] else 0)
             -(1 if keys[pygame.K_LEFT] or keys[pygame.K_a] else 0))
@@ -4342,8 +4781,11 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
             -(1 if keys[pygame.K_UP] or keys[pygame.K_w] else 0))
         if story_menu is not None or help_dialog or ctx_menu is not None:
             dx=dy=0          # 弹窗/菜单态：封锁方向键移动（W/S 在菜单里是导航）
+        if dx!=0 or dy!=0: player_move_target=None   # 键盘优先：拖拽走位目标让位给方向键
         _dt=clock.tick(60)/1000.0                  # 渲染恒 60fps：输入/浮字/悬停与仿真解耦
-        if drag is None and not cam_free and world.player:   # 相机软跟随玩家（自由镜头/拖拽时让位）
+        if cam_hold and (abs(player.fx-cam_hold_pos[0])>1e-6 or abs(player.fy-cam_hold_pos[1])>1e-6):
+            cam_hold=False                     # 玩家一移动：驻留结束，恢复软跟随
+        if drag is None and not cam_free and not cam_hold and world.player:   # 相机软跟随玩家（自由镜头/拖拽/驻留时让位）
             _px,_py=grid_ground(player.fx,player.fy)
             _tx=_px-MAP_W/(2.0*zoom); _ty=_py-MAP_H/(2.0*zoom)
             _k=min(1.0,_dt*6.0)
@@ -4359,9 +4801,17 @@ def run_gui(tps=1, max_ticks=None, seed=0, screenshot=None, start_tick=0, config
             for _aa in world.agents:
                 if _aa.alive: _prev_pos[_aa.aid]=(_aa.fx,_aa.fy)
             if dx!=0 or dy!=0:
-                player.move(dx,dy,world.size)
-                player_walk_phase=(player_walk_phase+0.5)%1.0   # 每 sim tick 半步：1 格/秒步行节奏
+                # 玩家步长由 PlayerAgent.speed 基线决定（4 格/tick ≈ 4 格/秒）；
+                # 注意 move() 内部对方向做归一化，外部再乘系数无效。
+                apply_move_input(player,dx,dy,world.size)
+                player_walk_phase=(player_walk_phase+0.5)%1.0
                 if player.energy<5: player.rest()
+            elif (player_move_target is not None and story_menu is None
+                  and not help_dialog and ctx_menu is None):
+                # 拖拽走位：目标格 → 直线方向 → apply_move_input（修炼中由 move() 自行拒绝）
+                if _walk_toward(*player_move_target):
+                    player_walk_phase=(player_walk_phase+0.5)%1.0
+                    if player.energy<5: player.rest()
             note_events(world.tick()); sample_history()
             for _tr in getattr(world,"last_goal_transitions",[]) or []:
                 if _tr["status"]=="active":
@@ -4517,6 +4967,9 @@ if __name__=="__main__":
                     help="screenshot 模式：自动入线并打开剧情菜单（GUI 验收用）")
     ap.add_argument("--screenshot",metavar="PATH",
         help="render one frame to PNG and exit (no display needed: forces SDL_VIDEODRIVER=dummy)")
+    ap.add_argument("--map-shot",metavar="PATH",default=None,
+        help="export the whole world map (3600x3600, no HUD) to PNG and exit "
+             "(can be combined with --screenshot; no display needed: forces SDL_VIDEODRIVER=dummy)")
     ap.add_argument("--ui-preview",metavar="DIR",default=None,
         help="生成开局三屏预览图（纪元星图 / 抽签揭示 / 路线选择）到 DIR 后退出")
     ap.add_argument("--agents",type=int,default=None,
@@ -4532,16 +4985,17 @@ if __name__=="__main__":
     args=ap.parse_args()
     demo_cfg=build_demo_config(agents=args.agents,world_size=args.world_size,
         resources=args.resources,buildings=args.buildings,seed=args.seed)
-    # GUI 渲染器的地图边长写死在 WORLD_SIZE=60（等距投影按该常量算屏幕坐标）。
-    # 若按 1000 人自动配成 200×200，投射后大半智能体会落在画布外——看得见的世界
-    # 与跑着的世界不一致，这是"演示骗人"的典型形态。故演示路径强制地图边长 = WORLD_SIZE，
-    # 并把资源压在上限内；要跑 200×200 请加 --headless。
-    if (not args.headless) and args.world_size is None and args.agents:
+    # GUI 渲染器的地图边长写死在 WORLD_SIZE（tile_center 按该常量算屏幕坐标）。
+    # 若 config 的 world_size 与它不一致（默认 build_demo_config 给 60），投射后大半智能体
+    # 会落在画布外——看得见的世界与跑着的世界不一致，这是"演示骗人"的典型形态。
+    # 故 GUI 路径强制地图边长 = WORLD_SIZE，并把资源压在上限内；要跑别的尺寸请加 --headless。
+    if (not args.headless) and args.world_size is None:
         demo_cfg=build_demo_config(agents=args.agents,world_size=WORLD_SIZE,
             resources=args.resources,buildings=args.buildings,seed=args.seed)
-        print("[info] GUI 演示的地图锁定 %d×%d（渲染器常量）；资源受 %d 上限约束。"
+        print("[info] GUI 演示的地图锁定 %d×%d（渲染器常量）；初始资源 %d，再生上限 %d。"
               "算力更大的世界请用 --headless --world-size N。"
-              % (WORLD_SIZE,WORLD_SIZE,demo_cfg.initial_resources))
+              % (WORLD_SIZE,WORLD_SIZE,demo_cfg.initial_resources,
+                 int(WORLD_SIZE*WORLD_SIZE*0.08)))
     if args.verify_determinism:
         raise SystemExit(0 if verify_determinism(ticks=args.ticks,seed=args.seed,
             agents=args.agents,world_size=args.world_size) else 1)
@@ -4551,11 +5005,12 @@ if __name__=="__main__":
     if args.ui_preview:
         render_ui_previews(args.ui_preview, seed=args.seed)
         raise SystemExit(0)
-    if args.screenshot:
+    if args.screenshot or args.map_shot:
         os.environ.setdefault("SDL_VIDEODRIVER","dummy")   # 必须在 pygame.init() 之前设置
         if args.window: os.environ["SRDEMO_WINDOW"]=args.window
         run_gui(tps=args.tps,seed=args.seed,max_ticks=args.ticks,screenshot=args.screenshot,config=demo_cfg,
                 auto_story=args.auto_story,route=args.route or "magic",auto_birth=True,
+                map_shot=args.map_shot,
                 start_tick=EraCalendar.get_era(args.era)["start_tick"] if args.era else 0)
         raise SystemExit(0)
     _print_demo_note(demo_cfg)

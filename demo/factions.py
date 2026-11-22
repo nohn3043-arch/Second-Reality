@@ -172,7 +172,7 @@ def _npc_display(a) -> str:
 
 def assign_npc_identity(a, world_seed) -> None:
     """给一名 NPC 赋势力归属（派生态，运行时属性）。
-    第二批：职阶已是世界账本态（降生时凡阶 35 池抽签、进 to_dict/state_hash），
+    第二批：职阶已是世界账本态（降生时普通稀有度 35 池抽签、进 to_dict/state_hash），
     此处不再覆写职阶——否则账本态与派生态打架，挂载/不挂载的 state_hash 必分歧；
     仅旧世界（无职阶的 NPC）惰性补抽全池职阶。"""
     if getattr(a, "faction", None) is not None:
