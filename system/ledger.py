@@ -107,13 +107,17 @@ def is_hex64(value: Optional[str]) -> bool:
 
 def is_finite_positive(value: Any) -> bool:
     """数值必须有限且大于 0。"""
-    return isinstance(value, (int, float)) and math.isfinite(value) and value > 0
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return value > 0 and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def default_world_data_dir(world_id: str) -> str:
     """按 world_id 隔离默认持久化目录。"""
-    safe = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in world_id)
-    return os.path.join(_DEFAULT_DATA_DIR, safe or "default")
+    return os.path.join(_DEFAULT_DATA_DIR, "world-" + _sha256_hex(world_id))
 
 
 # ============================================================
@@ -352,6 +356,8 @@ class Storage:
         if shard_key is not None:
             self.router.shard_of(shard_key)
         with self._lock:
+            if self.backend == "postgres":
+                return self._conn.query(sql, params, end_transaction=self._tx_depth == 0)
             return self._conn.execute(sql, params).fetchall()
 
     def transaction(self):
@@ -419,19 +425,21 @@ class _PostgresConnection:
             "BIGSERIAL PRIMARY KEY",
         )
         # 布尔整数列保持 INTEGER（PG 兼容）
-        return out
+        return out.replace(" REAL", " DOUBLE PRECISION")
 
     def execute(self, sql: str, params: tuple = ()) -> None:
         cur = self._conn.cursor()
-        cur.execute(self._translate_sql(sql), params)
+        cur.execute(self._translate_sql(sql).replace("?", "%s"), params)
         cur.close()
 
-    def query(self, sql: str, params: tuple = ()) -> list:
-        cur = self._conn.cursor()
-        cur.execute(self._translate_sql(sql), params)
-        rows = cur.fetchall()
-        cur.close()
-        return rows
+    def query(self, sql: str, params: tuple = (), end_transaction: bool = True) -> list:
+        try:
+            with self._conn.cursor() as cur:
+                cur.execute(self._translate_sql(sql).replace("?", "%s"), params)
+                return cur.fetchall()
+        finally:
+            if end_transaction:
+                self._conn.rollback()
 
     def commit(self) -> None:
         self._conn.commit()
@@ -446,13 +454,15 @@ class _PostgresConnection:
     def _translate_sql(sql: str) -> str:
         """运行时 SQL 方言转换（INSERT OR REPLACE → ON CONFLICT）。"""
         upper = sql.lstrip().upper()
+        if upper.startswith("CREATE TABLE"):
+            return _PostgresConnection._translate_ddl(sql)
+        if upper.startswith("INSERT OR IGNORE INTO"):
+            return sql.replace("INSERT OR IGNORE INTO", "INSERT INTO", 1) + " ON CONFLICT DO NOTHING"
         if upper.startswith("INSERT OR REPLACE INTO"):
             # INSERT OR REPLACE INTO tbl (cols) VALUES (?) →
             # INSERT INTO tbl (cols) VALUES (?) ON CONFLICT DO UPDATE SET ...
             # 简化策略：用 ON CONFLICT DO NOTHING 替代（幂等写入场景）
-            return sql.replace("INSERT OR REPLACE INTO", "INSERT INTO", 1).replace(
-                "VALUES", "ON CONFLICT DO NOTHING VALUES", 1
-            ) if "ON CONFLICT" not in sql.upper() else sql
+            return sql.replace("INSERT OR REPLACE INTO", "INSERT INTO", 1) + " ON CONFLICT DO NOTHING"
         if upper.startswith("BEGIN IMMEDIATE"):
             return "BEGIN"
         return sql
@@ -469,7 +479,10 @@ class _StorageTransaction:
         # 必须持有 storage 锁后再 BEGIN，否则与其他 execute() 锁竞争
         self._storage._lock.acquire()
         try:
-            self._storage._conn.execute("BEGIN IMMEDIATE")
+            if self._storage._tx_depth == 0:
+                self._storage._conn.execute("BEGIN IMMEDIATE")
+            else:
+                self._storage.execute(f"SAVEPOINT nested_{self._storage._tx_depth}")
             self._storage._tx_depth += 1
             self._entered = True
         except Exception:
@@ -479,8 +492,17 @@ class _StorageTransaction:
 
     def __exit__(self, exc_type, exc, tb):
         try:
-            if exc_type is None:
-                self._storage._conn.commit()
+            if self._storage._tx_depth > 1:
+                name = f"nested_{self._storage._tx_depth - 1}"
+                if exc_type is not None:
+                    self._storage.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                self._storage.execute(f"RELEASE SAVEPOINT {name}")
+            elif exc_type is None:
+                try:
+                    self._storage._conn.commit()
+                except Exception:
+                    self._storage._conn.rollback()
+                    raise
             else:
                 self._storage._conn.rollback()
         finally:
@@ -633,39 +655,37 @@ class HistoryLedger:
         self, storage: Optional[Storage] = None, data_dir: Optional[str] = None
     ):
         self._storage = storage or Storage(data_dir=data_dir)
-        self.chain: List[tuple] = []  # [(timestamp, event_data, block_hash), ...]
-        self._load()
 
-    def _load(self) -> None:
-        for row in self._storage.query(
-            "SELECT timestamp, event, block_hash FROM history ORDER BY seq"
-        ):
-            self.chain.append((row[0], json.loads(row[1]), row[2]))
+    @property
+    def chain(self) -> List[tuple]:
+        return [
+            (ts, json.loads(event), block_hash)
+            for ts, event, block_hash in self._storage.query(
+                "SELECT timestamp, event, block_hash FROM history ORDER BY seq"
+            )
+        ]
 
     def append(self, event: Dict) -> str:
         """追加世界事件，返回该事件区块哈希。链接前一区块，仅追加不改写。"""
         if not isinstance(event, dict):
             event = {"payload": event}
-        ts = event.get("timestamp", time.time())
+        ts = float(event.get("timestamp", time.time()))
+        if not math.isfinite(ts):
+            raise ValueError("history timestamp must be finite")
         event_json = json.dumps(event, ensure_ascii=False, sort_keys=True)
-        with self._storage._lock:
-            try:
-                self._storage._conn.execute("BEGIN IMMEDIATE")
-                row = self._storage._conn.execute(
-                    "SELECT block_hash FROM history ORDER BY seq DESC LIMIT 1"
-                ).fetchone()
-                prev_hash = row[0] if row else None
-                block_hash = _sha256_hex(f"{ts}|{event_json}|{prev_hash or ''}")
-                self._storage._conn.execute(
-                    "INSERT INTO history (timestamp, event, block_hash, prev_hash) "
-                    "VALUES (?, ?, ?, ?)",
-                    (ts, event_json, block_hash, prev_hash),
-                )
-                self._storage._conn.commit()
-            except Exception:
-                self._storage._conn.rollback()
-                raise
-        self.chain.append((ts, event, block_hash))
+        with self._storage.transaction():
+            if self._storage.backend == "postgres":
+                self._storage.execute("LOCK TABLE history IN SHARE ROW EXCLUSIVE MODE")
+            rows = self._storage.query(
+                "SELECT block_hash FROM history ORDER BY seq DESC LIMIT 1"
+            )
+            prev_hash = rows[0][0] if rows else None
+            block_hash = _sha256_hex(f"{ts}|{event_json}|{prev_hash or ''}")
+            self._storage.execute(
+                "INSERT INTO history (timestamp, event, block_hash, prev_hash) "
+                "VALUES (?, ?, ?, ?)",
+                (ts, event_json, block_hash, prev_hash),
+            )
         logger.info("history append block_hash=%s prev_hash=%s", block_hash, prev_hash)
         return block_hash
 
@@ -678,8 +698,17 @@ class HistoryLedger:
         for ts, event, block_hash, prev_hash in rows:
             expected = _sha256_hex(f"{ts}|{event}|{prev_hash or ''}")
             if expected != block_hash:
-                return False
-            if prev is not None and prev_hash != prev:
+                try:
+                    supplied = json.loads(event).get("timestamp")
+                    legacy_match = (
+                        supplied is not None and float(supplied) == ts
+                        and _sha256_hex(f"{supplied}|{event}|{prev_hash or ''}") == block_hash
+                    )
+                except (AttributeError, ValueError, TypeError, OverflowError):
+                    return False
+                if not legacy_match:
+                    return False
+            if prev_hash != prev:
                 return False
             prev = block_hash
         return True
@@ -711,9 +740,12 @@ class EconomicReserve:
         self.unilateral_fee = False
         self.asset_bound_to_soul = True
         self.oracle_sources: List[str] = list(oracle_sources or [])
-        self._ledger: Dict[str, Dict] = {}
         self._load_oracles()
-        self._load_assets()
+        self._decisions = threading.local()
+
+    @property
+    def _last_decision(self):
+        return getattr(self._decisions, "last", None)
 
     def _load_oracles(self) -> None:
         row = self._storage.query("SELECT value FROM meta WHERE key='oracle_sources'")
@@ -726,19 +758,29 @@ class EconomicReserve:
             (json.dumps(self.oracle_sources),),
         )
 
-    def _load_assets(self) -> None:
-        for row in self._storage.query(
-            "SELECT asset_id, owner_soul, total_supply, reserve_amount FROM reserve"
-        ):
-            self._ledger[row[0]] = {
-                "owner_soul": row[1],
-                "total_supply": row[2],
-                "reserve_amount": row[3],
+    @property
+    def _ledger(self) -> Dict[str, Dict]:
+        return {
+            row[0]: {
+                "owner_soul": row[1], "total_supply": row[2], "reserve_amount": row[3]
             }
+            for row in self._storage.query(
+                "SELECT asset_id, owner_soul, total_supply, reserve_amount FROM reserve"
+            )
+        }
+
+    def _asset(self, asset_id: str) -> Optional[Dict]:
+        if not isinstance(asset_id, str):
+            return None
+        rows = self._storage.query(
+            "SELECT owner_soul, total_supply, reserve_amount FROM reserve WHERE asset_id=?",
+            (asset_id,),
+        )
+        return dict(zip(("owner_soul", "total_supply", "reserve_amount"), rows[0])) if rows else None
 
     def owner_of(self, asset_id: str) -> Optional[str]:
         """查询某锚定资产的归属灵魂，供鉴权层绑定持证人身份。"""
-        asset = self._ledger.get(asset_id)
+        asset = self._asset(asset_id)
         return asset["owner_soul"] if asset else None
 
     def register_oracle(self, source_id: str) -> None:
@@ -754,93 +796,116 @@ class EconomicReserve:
         owner_soul: str,
         initial_reserve: Optional[float] = None,
     ) -> bool:
-        """
-        发行锚定资产。initial_reserve 提供时按 1:1 存入储备（real_peg_1to1）；
-        省略时储备为 0，调用方须随后 deposit_reserve 补足方可赎回。
-        """
+        """受信任的本地入账方须提供已落实的初始储备，储备不得低于发行量。"""
         if (
             not isinstance(asset_id, str)
             or not asset_id
             or not is_hex64(owner_soul)
             or not is_finite_positive(amount)
-            or asset_id in self._ledger
+            or not is_finite_positive(initial_reserve)
+            or initial_reserve < amount
         ):
             return False
-        # initial_reserve 省略时按 law 「发行即 1:1 足额储备」默认等于发行量
-        if initial_reserve is None:
-            initial_reserve = amount
-        elif not is_finite_positive(initial_reserve) or initial_reserve < amount:
-            return False
-        self._ledger[asset_id] = {
-            "owner_soul": owner_soul,
-            "total_supply": amount,
-            "reserve_amount": initial_reserve,
-        }
-        self._sync_asset(asset_id)
-        self._log(asset_id, "issue", amount, owner_soul)
+        with self._storage.transaction():
+            self._lock_reserve()
+            if self._asset(asset_id) is not None:
+                return False
+            self._storage.execute(
+                "INSERT INTO reserve (asset_id, owner_soul, total_supply, reserve_amount, updated_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (asset_id, owner_soul, float(amount), float(initial_reserve), time.time()),
+            )
+            self._log(asset_id, "issue", float(amount), owner_soul)
         return True
 
     def deposit_reserve(self, asset_id: str, amount: float) -> bool:
         """现实储备入账：锚定资产必须由等额储备背书。"""
-        asset = self._ledger.get(asset_id)
-        if not asset or not is_finite_positive(amount):
+        if not is_finite_positive(amount):
             return False
-        asset["reserve_amount"] += amount
-        self._sync_asset(asset_id)
-        self._log(asset_id, "reserve_in", amount, asset["owner_soul"])
+        with self._storage.transaction():
+            self._lock_reserve()
+            asset = self._asset(asset_id)
+            if asset is None or not self._balances_valid(asset):
+                return False
+            previous = asset["reserve_amount"]
+            reserve = previous + amount
+            if not math.isfinite(reserve) or reserve <= previous:
+                return False
+            self._update_asset(asset_id, asset["total_supply"], reserve)
+            self._log(asset_id, "reserve_in", float(amount), asset["owner_soul"])
         return True
 
     def reserve_ratio(self, asset_id: str) -> float:
         """储备率 = 储备金额 / 流通总量。"""
-        asset = self._ledger.get(asset_id)
-        if not asset or asset["total_supply"] <= 0:
+        return self._ratio(self._asset(asset_id))
+
+    @staticmethod
+    def _balances_valid(asset: Dict) -> bool:
+        return all(
+            value == 0 or is_finite_positive(value)
+            for value in (asset["total_supply"], asset["reserve_amount"])
+        )
+
+    @classmethod
+    def _ratio(cls, asset: Optional[Dict]) -> float:
+        if asset is None or not cls._balances_valid(asset):
+            return 0.0
+        if asset["total_supply"] == 0:
             return 1.0
         return asset["reserve_amount"] / asset["total_supply"]
 
     def reserve_ratio_ok(self, asset_id: str) -> bool:
         """PoR：储备率 < 100% 即暂停兑换并公示（law 强制）。"""
-        return self.reserve_ratio(asset_id) >= 1.0
+        return self._fully_backed(self._asset(asset_id))
+
+    @classmethod
+    def _fully_backed(cls, asset: Optional[Dict]) -> bool:
+        return (
+            asset is not None
+            and cls._balances_valid(asset)
+            and asset["reserve_amount"] >= asset["total_supply"]
+        )
 
     def redeem(self, asset_id: str, amount: float, soul_hash: str) -> bool:
         """赎回权：持币人随时按 1:1 兑回现实法币；通道常驻不可单方关停。"""
-        asset = self._ledger.get(asset_id)
-        if not asset or asset["owner_soul"] != soul_hash:
+        self._decisions.last = None
+        if not is_finite_positive(amount):
             return False
-        if not is_finite_positive(amount) or amount > asset["total_supply"]:
-            return False
-        if amount > asset["reserve_amount"]:
-            return False  # 储备不足：暂停兑换（PoR 约束）
-        # 第3层授权：大额赎回需延迟/多签，未完成前拒绝
-        self._last_decision = None
-        if self.authorization is not None:
-            decision = self.authorization.authorize(
-                soul_hash, 
-                "redeem", 
-                amount,
-                payload={"asset_id": asset_id, "amount": amount}
-            )
-            if not decision["allowed"]:
-                self._last_decision = decision
+        with self._storage.transaction():
+            self._lock_reserve()
+            asset = self._asset(asset_id)
+            if not self._fully_backed(asset) or asset["owner_soul"] != soul_hash:
                 return False
-        asset["total_supply"] -= amount
-        asset["reserve_amount"] -= amount
-        self._sync_asset(asset_id)
-        self._log(asset_id, "redeem", amount, soul_hash)
+            supply, reserve = asset["total_supply"], asset["reserve_amount"]
+            remaining_supply, remaining_reserve = supply - amount, reserve - amount
+            if amount > supply or remaining_supply >= supply or remaining_reserve >= reserve:
+                return False
+            if self.authorization is not None:
+                decision = self.authorization.authorize(
+                    soul_hash, "redeem", amount,
+                    payload={"asset_id": asset_id, "amount": amount},
+                )
+                if not decision["allowed"]:
+                    self._decisions.last = decision
+                    return False
+            self._update_asset(asset_id, remaining_supply, remaining_reserve)
+            self._log(asset_id, "redeem", float(amount), soul_hash)
         return True
 
     def proof_of_reserve_report(self) -> List[Dict]:
         """PoR 报表：供审计与全网公示（注：proof_of_reserve 为审计布尔属性，方法名错开）。"""
-        return [
-            {
+        report = []
+        for aid, a in sorted(self._ledger.items()):
+            ratio = self._ratio(a)
+            report.append({
                 "asset_id": aid,
                 "owner_soul": a["owner_soul"],
                 "total_supply": a["total_supply"],
                 "reserve_amount": a["reserve_amount"],
-                "ratio": round(self.reserve_ratio(aid), 4),
-                "poR_ok": self.reserve_ratio_ok(aid),
-            }
-            for aid, a in sorted(self._ledger.items())
-        ]
+                "ratio": round(ratio, 4) if math.isfinite(ratio) else None,
+                "poR_ok": self._fully_backed(a),
+            })
+        return report
 
     def compliant(self) -> bool:
         """并网即查：对齐 EconomicBaseline.compliant（law 经济标准）。"""
@@ -854,9 +919,7 @@ class EconomicReserve:
             return False
         if len(self.oracle_sources) < int(NOHN_LAW_AXIOMS["oracle_min_sources"]):
             return False
-        if any(not self.reserve_ratio_ok(aid) for aid in self._ledger):
-            return False
-        return True
+        return all(self._fully_backed(asset) for asset in self._ledger.values())
 
     # ------------------------------------------------------------
     # 第负一章 · 轮回：守恒律（账目侧单一权威实现）
@@ -877,6 +940,8 @@ class EconomicReserve:
         """
         residual = 0.0
         for asset in self._ledger.values():
+            if not self._balances_valid(asset):
+                return math.inf
             gap = float(asset.get("total_supply", 0.0)) - float(
                 asset.get("reserve_amount", 0.0)
             )
@@ -890,19 +955,14 @@ class EconomicReserve:
             NOHN_LAW_AXIOMS["conservation_tolerance"]
         )
 
-    def _sync_asset(self, asset_id: str) -> None:
-        a = self._ledger[asset_id]
+    def _lock_reserve(self) -> None:
+        if self._storage.backend == "postgres":
+            self._storage.execute("LOCK TABLE reserve IN SHARE ROW EXCLUSIVE MODE")
+
+    def _update_asset(self, asset_id: str, supply: float, reserve: float) -> None:
         self._storage.execute(
-            "INSERT OR REPLACE INTO reserve "
-            "(asset_id, owner_soul, total_supply, reserve_amount, updated_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (
-                asset_id,
-                a["owner_soul"],
-                a["total_supply"],
-                a["reserve_amount"],
-                time.time(),
-            ),
+            "UPDATE reserve SET total_supply=?, reserve_amount=?, updated_at=? WHERE asset_id=?",
+            (supply, reserve, time.time(), asset_id),
         )
 
     def _log(

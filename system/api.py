@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import select
@@ -30,6 +31,7 @@ from typing import Any, Dict, Optional
 from .runtime import World
 from .keys import load_or_create_key, generate_key, verify_signature
 from .ledger import is_hex64
+from .agent_engine import MemoryIntegrityError
 
 logger = logging.getLogger(__name__)
 
@@ -56,8 +58,9 @@ _PUBLIC_ROUTES = {
 def _safe_float(value, default: float = 0.0) -> Optional[float]:
     """安全转 float，失败返回 None（供调用方区分 0 和非法值）。"""
     try:
-        return float(value)
-    except (ValueError, TypeError):
+        number = float(value)
+        return number if not isinstance(value, bool) and math.isfinite(number) else None
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
@@ -232,17 +235,18 @@ class ChallengeManager:
         self, soul_hash: str, nonce: str, signature_b64: str, pubkey: bytes
     ) -> bool:
         """校验挑战-响应签名：一次性、未过期、验签通过，三者缺一即拒。"""
-        with self._lock:
-            entry = self.challenges.pop(soul_hash, None)  # 一次性：用后即焚
-        if not entry or entry["nonce"] != nonce:
-            return False
-        if entry["expires"] < int(time.time()):
-            return False
         try:
-            signature = base64.b64decode(signature_b64)
-        except Exception:
+            signature = base64.b64decode(signature_b64, validate=True)
+        except (TypeError, ValueError):
             return False
-        return verify_signature(pubkey, nonce.encode("utf-8"), signature)
+        with self._lock:
+            entry = self.challenges.get(soul_hash)
+            if not entry or entry["nonce"] != nonce or entry["expires"] <= time.time():
+                return False
+            if not verify_signature(pubkey, nonce.encode("utf-8"), signature):
+                return False
+            del self.challenges[soul_hash]
+            return True
 
 
 class WorldAPI:
@@ -254,6 +258,12 @@ class WorldAPI:
         key_path = os.path.join(world.storage.data_dir, "challenge_key")
         self.auth = ChallengeManager(key_path=key_path)
 
+    def authenticated_soul(self, token: Optional[str]) -> Optional[str]:
+        soul = self.world.sessions.verify(
+            token, credential_vault=self.world.credentials
+        )
+        return soul if soul and self.world.soul_ledger.exists(soul) else None
+
     # ---- 路由分发 ----
     def dispatch(
         self, method: str, path: str, body: Dict, token: Optional[str],
@@ -261,11 +271,9 @@ class WorldAPI:
     ) -> tuple:
         """返回 (status, payload_dict)。"""
         # 有状态会话验证（可撤销）；灵魂未注册则 token 无效；凭证吊销即 token 失效
-        soul = self.world.sessions.verify(
-            token, credential_vault=self.world.credentials
-        )
-        if soul is not None and not self.world.soul_ledger.exists(soul):
-            soul = None
+        if not isinstance(body, dict):
+            return 400, {"error": "JSON body must be an object"}
+        soul = self.authenticated_soul(token)
         logger.info(
             "request method=%s path=%s client_ip=%s soul=%s",
             method,
@@ -282,7 +290,6 @@ class WorldAPI:
         if (
             soul is None
             and (method, path) not in _PUBLIC_ROUTES
-            and not path.startswith("/ws/")
         ):
             return 401, {"error": "authentication required"}
 
@@ -311,10 +318,15 @@ class WorldAPI:
                              "如需企业级批量注册，请联系协议监护人申请邀请码"
                 }
             genesis_proof = body.get("genesis_proof")
+            personality = body.get("personality")
+            if personality is not None:
+                declaration = genesis_proof.get("declaration") if isinstance(genesis_proof, dict) else None
+                if not isinstance(declaration, dict) or personality != declaration.get("personality"):
+                    return 400, {"error": "personality must match the signed genesis declaration"}
             agent = self.world.spawn_agent(
                 soul_hash=body.get("soul_hash"),
                 genesis_proof=genesis_proof,
-                personality=body.get("personality"),
+                personality=personality,
             )
             if agent is None:
                 return 400, {
@@ -337,7 +349,10 @@ class WorldAPI:
             soul_hash = path[len("/memory/") :]
             if soul != soul_hash:
                 return 403, {"error": "仅本人可导出自身记忆"}
-            mem = self.world.memory_integrity.export_memory(soul_hash)
+            try:
+                mem = self.world.memory_integrity.export_memory(soul_hash)
+            except MemoryIntegrityError:
+                return 409, {"error": "memory integrity verification failed"}
             return 200, mem
 
         # ---- 经济操作 ----
@@ -348,28 +363,17 @@ class WorldAPI:
             owner_soul = body.get("owner_soul", "")
             if owner_soul != soul:
                 return 403, {"error": "仅可为自己发行锚定资产"}
-            if amount is None:
-                return 400, {"error": "amount must be a number"}
-            # initial_reserve 可选：省略时先发行后补足（law §2.3），提供时 1:1 足额
-            initial_reserve = body.get("initial_reserve")
-            if initial_reserve is not None:
-                initial_reserve = _safe_float(initial_reserve)
-            ok = self.world.economy.issue_pegged(
-                body.get("asset_id", ""),
-                amount,
-                owner_soul,
-                initial_reserve=initial_reserve,
-            )
-            return (200 if ok else 400), {"issued": ok}
+            if amount is None or amount <= 0:
+                return 400, {"error": "amount must be finite and positive"}
+            return 503, {"error": "verified reserve settlement is unavailable"}
         if method == "POST" and path == "/economy/deposit":
             amount = _safe_float(body.get("amount", 0))
             asset_id = body.get("asset_id", "")
             if self.world.economy.owner_of(asset_id) != soul:
                 return 403, {"error": "仅资产所有者可补足储备"}
-            if amount is None:
-                return 400, {"error": "amount must be a number"}
-            ok = self.world.economy.deposit_reserve(asset_id, amount)
-            return (200 if ok else 400), {"deposited": ok}
+            if amount is None or amount <= 0:
+                return 400, {"error": "amount must be finite and positive"}
+            return 503, {"error": "verified reserve settlement is unavailable"}
         if method == "POST" and path == "/economy/redeem":
             amount = _safe_float(body.get("amount", 0))
             soul_hash = body.get("soul_hash", "")
@@ -428,12 +432,10 @@ class WorldAPI:
             import hashlib as _hl
             pubkey_fingerprint = _hl.sha256(pubkey).hexdigest()[:32]
             existing_creds = self.world.credentials.get_credentials(soul_hash)
-            already_bound = any(
-                _hl.sha256(c["public_key"]).hexdigest()[:32] == pubkey_fingerprint
-                and not c["revoked"]
-                for c in existing_creds
-            )
-            if not already_bound:
+            bound = [c for c in existing_creds if c["public_key"] == pubkey]
+            if bound and all(c["revoked"] for c in bound):
+                return 403, {"error": "登录凭证已吊销"}
+            if not bound:
                 self.world.credentials.bind_credential(
                     soul_hash, pubkey, "primary"
                 )
@@ -919,8 +921,9 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length)) if length else {}
-        except (json.JSONDecodeError, ValueError, TypeError):
-            body = {}
+        except (ValueError, TypeError):
+            self._respond(400, {"error": "invalid JSON body"})
+            return
         token = self.headers.get("Authorization")
         client_ip = self._client_ip()
         try:
@@ -954,8 +957,21 @@ class _Handler(BaseHTTPRequestHandler):
           {"action": "unsubscribe", "events": ["audit"]}
           {"action": "ping"}
         """
+        token = self.headers.get("Authorization")
+        if self.api.authenticated_soul(token) is None:
+            self._respond(401, {"error": "authentication required"})
+            return
         try:
             key = self.headers.get("Sec-WebSocket-Key", "")
+            try:
+                valid_key = len(base64.b64decode(key, validate=True)) == 16
+            except ValueError:
+                valid_key = False
+            if not valid_key or self.headers.get("Sec-WebSocket-Version") != "13":
+                self._respond(400, {"error": "invalid WebSocket handshake"})
+                return
+            self.protocol_version = "HTTP/1.1"
+            self.close_connection = True
             self.send_response(101, "Switching Protocols")
             self.send_header("Upgrade", "websocket")
             self.send_header("Connection", "Upgrade")
@@ -966,7 +982,7 @@ class _Handler(BaseHTTPRequestHandler):
             push_interval = 1.0  # 推送间隔（秒）
             last_push = 0.0
 
-            while True:
+            while self.api.authenticated_soul(token) is not None:
                 # 非阻塞检查客户端是否有数据可读（select 超时 0.1s）
                 # 用 select 而非 socket.settimeout，彻底区分"超时无数据"和"连接断开"
                 try:
@@ -984,6 +1000,8 @@ class _Handler(BaseHTTPRequestHandler):
                         if payload:
                             try:
                                 cmd = json.loads(payload)
+                                if not isinstance(cmd, dict):
+                                    continue
                                 action = cmd.get("action", "")
                                 if action == "subscribe":
                                     events = cmd.get("events", [])
@@ -1005,6 +1023,8 @@ class _Handler(BaseHTTPRequestHandler):
 
                 # 周期性推送
                 now = time.time()
+                if self.api.authenticated_soul(token) is None:
+                    break
                 if now - last_push >= push_interval:
                     snapshot = self.api.stream_snapshot()
                     snapshot["event"] = "world_state"

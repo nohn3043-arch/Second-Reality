@@ -228,7 +228,7 @@ flowchart TB
 
 | STORAGE | 账本 | 会话 | 适用场景 |
 |---|---|---|---|
-| `sqlite`（默认） | 磁盘 SQLite（`.world_data/`） | 与账本同一数据库 | 单机 / 演示 |
+| `sqlite`（默认） | 磁盘 SQLite（`.world_data/world-<world_id 的 SHA-256>/`） | 与账本同一数据库 | 单机 / 演示 |
 | `memory` | 进程内 `:memory:`（无磁盘） | 内存字典 | 测试 / 无状态演示 |
 | `redis` | 本地 SQLite | Redis（需 `pip install redis`；缺失时回退 SQLite） | 多实例共享会话 |
 | `postgres` | 经 psycopg2 的 PostgreSQL（DSN 来自 `DATABASE_URL` 或 `pg_dsn`） | SQLite | 大规模账本 —— 需驱动，不会静默回退 |
@@ -322,7 +322,12 @@ ok, failures = ProtocolValidator().validate(world_config)
 
 ### C. API 集成（REST + WebSocket）
 
-关键端点：`GET /health`、`GET /world`、`POST /world/tick`、`GET /world/snapshot`、`GET /audit`、`GET /audit/full`、`POST /agent/spawn`、`POST /protocol/validate`、`/auth/*`（挑战 → 签发 → 刷新 → 撤销，延迟操作 批准/取消/处理）、`/credentials/*`（绑定 / 列出 / 撤销）、`/aa/*`（账户抽象：会话密钥 签发 / 列出 / 撤销 / 挑战 / 执行）、`/keys/*`（签名密钥 列出 / 轮换 / 撤销）、`POST /identity/root/generate`、`/roaming/*`（世界注册 / 证书签发 / 验证 / 映射 / 映射查询）、`/recovery/*`（发起 / 添加守护人 / 批准 / 取消 / 完成）、`/economy/*`（por / 发行 / 存入 / 兑付），以及持久化 WebSocket 流 `/ws/world`。
+关键端点：`GET /health`、`GET /world`、`POST /world/tick`、`POST /world/snapshot`、`GET /audit`、`GET /audit/full`、`POST /agent/spawn`、`POST /protocol/validate`、`/auth/*`（挑战 → 签发 → 刷新 → 撤销，延迟操作 批准/取消/处理）、`/credentials/*`（绑定 / 列出 / 撤销）、`/aa/*`（账户抽象：会话密钥 签发 / 列出 / 撤销 / 挑战 / 执行）、`/keys/*`（签名密钥 列出 / 轮换 / 撤销）、`POST /identity/root/generate`、`/roaming/*`（世界注册 / 证书签发 / 验证 / 映射 / 映射查询）、`/recovery/*`（发起 / 添加守护人 / 批准 / 取消 / 完成）、`/economy/*`（por / 发行 / 存入 / 兑付），以及持久化 WebSocket 流 `/ws/world`。
+
+- 先提交已签名的创世声明注册，再用登记公钥对应的私钥签署登录挑战，领取会话令牌。公开注册的可选 `personality` 须与签名声明一致。WebSocket 升级请求在 `Authorization: Bearer ...` 请求头中携带访问令牌。
+- 接入可核验的储备结算之前，HTTP 发行和入金返回 `503`。受信任的本地调用方使用 `issue_pegged` 时须明确提供足额的 `initial_reserve`。
+- 旧版单世界数据库可以通过原 `world_id` 和显式 `data_dir` 重新打开。混存多个世界的旧库会被拒绝。重启后继续使用同一目录及记忆封存密钥，旧记忆以现存且签名校验通过的记录建立清单基线。
+- 治理使用传给 `World` 的 `governance_keys`，每个节点有独立的 Ed25519 公钥。节点以签名登记节点 ID，并对 `vote_message` 生成的选票内容签名。调用 `fork_world` 时传入已通过的提案 ID，提案内容须为对应的 `{"type": "fork_world", "changes": ...}`，每项提案只能执行一次分叉。
 
 <strong>⚠ 生产加固提示</strong> —— 这是参考实现，不是开箱即用的生产部署。在暴露任何实例前，运营方必须自行加固。集成方应补齐的已知缺口：
 

@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from .ledger import Storage
+from .ledger import Storage, is_hex64
 from .keys import load_or_create_key
 
 
@@ -50,10 +50,14 @@ class MemoryGuardian:
     def verify_memory(
         self, memory: Dict, seal: str, soul_hash: Optional[str] = None
     ) -> bool:
-        """验证记忆完整性。若提供 soul_hash 则做密码学校验，否则降级为结构校验。"""
-        if soul_hash:
-            return hmac.compare_digest(self.seal_memory(memory, soul_hash), seal)
-        return isinstance(seal, str) and len(seal) == 64
+        """校验封存签名必须同时提供灵魂标识和封存密钥。"""
+        if not soul_hash or self._seal_key is None or not is_hex64(seal):
+            return False
+        return hmac.compare_digest(self.seal_memory(memory, soul_hash), seal)
+
+
+class MemoryIntegrityError(ValueError):
+    """存档内容与已封存的记忆清单不符。"""
 
 
 class MemoryVault:
@@ -68,50 +72,136 @@ class MemoryVault:
             "seq INTEGER PRIMARY KEY AUTOINCREMENT, soul_hash TEXT NOT NULL, "
             "memory TEXT NOT NULL, seal TEXT NOT NULL, ts REAL NOT NULL)"
         )
-        # 封存密钥：经 KMS 抽象托管（默认文件后端），绝不用公开 soul_hash
-        seal_key = load_or_create_key(
-            os.path.join(self._storage.data_dir, "memory_seal_key")
+        self._storage.execute(
+            "CREATE INDEX IF NOT EXISTS memories_soul_seq ON memories (soul_hash, seq)"
         )
-        self.guardian = MemoryGuardian(seal_key=seal_key)
+        self._storage.execute(
+            "CREATE TABLE IF NOT EXISTS memory_manifests ("
+            "soul_hash TEXT PRIMARY KEY, count INTEGER NOT NULL, "
+            "head TEXT NOT NULL, seal TEXT NOT NULL)"
+        )
+        with self._storage.transaction():
+            self._lock_manifests()
+            seal_key = load_or_create_key(os.path.join(self._storage.data_dir, "memory_seal_key"))
+            self.guardian = MemoryGuardian(seal_key=seal_key)
+            self._adopt_legacy_memories()
+
+    def _lock_manifests(self) -> None:
+        if self._storage.backend == "postgres":
+            self._storage.execute("LOCK TABLE memory_manifests IN SHARE ROW EXCLUSIVE MODE")
+
+    @staticmethod
+    def _extend_head(head: str, seq: int, seal: str, timestamp: float) -> str:
+        return hashlib.sha256(f"{head}|{seq}|{seal}|{timestamp}".encode("ascii")).hexdigest()
+
+    def _manifest_seal(self, soul_hash: str, count: int, head: str) -> str:
+        return self.guardian.seal_memory({"count": count, "head": head}, f"manifest:{soul_hash}")
+
+    def _write_manifest(self, soul_hash: str, count: int, head: str) -> None:
+        self._storage.execute(
+            "INSERT INTO memory_manifests (soul_hash, count, head, seal) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (soul_hash) DO UPDATE SET count=excluded.count, "
+            "head=excluded.head, seal=excluded.seal",
+            (soul_hash, count, head, self._manifest_seal(soul_hash, count, head)),
+        )
+
+    def _read_manifest(self, soul_hash: str) -> Optional[Tuple[int, str]]:
+        rows = self._storage.query(
+            "SELECT count, head, seal FROM memory_manifests WHERE soul_hash=?", (soul_hash,)
+        )
+        if not rows:
+            return None
+        count, head, seal = rows[0]
+        if not is_hex64(seal) or not hmac.compare_digest(
+            self._manifest_seal(soul_hash, count, head), seal
+        ):
+            raise MemoryIntegrityError("memory manifest authentication failed")
+        return count, head
+
+    def _read_records(self, soul_hash: str) -> Tuple[List[tuple], str]:
+        records = []
+        head = ""
+        for seq, mem_json, seal, timestamp in self._storage.query(
+            "SELECT seq, memory, seal, ts FROM memories WHERE soul_hash=? ORDER BY seq", (soul_hash,)
+        ):
+            try:
+                memory = json.loads(mem_json)
+            except (TypeError, ValueError) as exc:
+                raise MemoryIntegrityError("invalid memory record") from exc
+            if not self.guardian.verify_memory(memory, seal, soul_hash):
+                raise MemoryIntegrityError("memory seal verification failed")
+            head = self._extend_head(head, seq, seal, timestamp)
+            records.append((seq, memory, seal, timestamp))
+        return records, head
+
+    def _adopt_legacy_memories(self) -> None:
+        flag = "memory_manifest_v1"
+        if self._storage.query("SELECT value FROM meta WHERE key=?", (flag,)):
+            return
+        for (soul_hash,) in self._storage.query("SELECT DISTINCT soul_hash FROM memories"):
+            try:
+                records, head = self._read_records(soul_hash)
+            except MemoryIntegrityError:
+                continue
+            self._write_manifest(soul_hash, len(records), head)
+        self._storage.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (flag, "1"))
 
     def store_memory(self, soul_hash: str, memory: Dict) -> str:
         """存储永久记忆，返回完整性证明（seal）。"""
         if not isinstance(memory, dict):
             memory = {"content": memory}
         seal = self.guardian.seal_memory(memory, soul_hash)
-        self._storage.execute(
-            "INSERT INTO memories (soul_hash, memory, seal, ts) VALUES (?, ?, ?, ?)",
-            (soul_hash, json.dumps(memory, ensure_ascii=False), seal, time.time()),
-        )
+        with self._storage.transaction():
+            self._lock_manifests()
+            manifest = self._read_manifest(soul_hash)
+            if manifest is None and self._storage.query(
+                "SELECT seq FROM memories WHERE soul_hash=? LIMIT 1", (soul_hash,)
+            ):
+                raise MemoryIntegrityError("memory manifest is missing")
+            count, head = manifest or (0, "")
+            seq, timestamp = self._storage.query(
+                "INSERT INTO memories (soul_hash, memory, seal, ts) VALUES (?, ?, ?, ?) RETURNING seq, ts",
+                (soul_hash, json.dumps(memory, ensure_ascii=False), seal, time.time()),
+            )[0]
+            self._write_manifest(soul_hash, count + 1, self._extend_head(head, seq, seal, timestamp))
         return seal
 
     def recall_memory(
         self, soul_hash: str, context: Optional[str] = None
     ) -> List[Dict]:
         """按灵魂检索记忆。context 可选做简单关键词过滤。"""
-        rows = self._storage.query(
-            "SELECT memory, seal FROM memories WHERE soul_hash=? ORDER BY seq",
-            (soul_hash,),
-        )
-        out = []
-        for mem_json, seal in rows:
-            mem = json.loads(mem_json)
-            if context and context not in json.dumps(mem, ensure_ascii=False):
-                continue
-            out.append({"memory": mem, "seal": seal})
-        return out
+        return [
+            {"memory": memory, "seal": seal}
+            for _, memory, seal, _ in self.verified_records(soul_hash)
+            if not context or context in json.dumps(memory, ensure_ascii=False)
+        ]
+
+    def verified_records(self, soul_hash: str) -> List[tuple]:
+        """一次读取并核验完整清单，返回含稳定序号与时间戳的记录。"""
+        with self._storage.transaction():
+            if self._storage.backend == "postgres":
+                self._storage.execute("LOCK TABLE memory_manifests IN SHARE MODE")
+            records, head = self._read_records(soul_hash)
+            manifest = self._read_manifest(soul_hash)
+            if manifest != (len(records), head) and (manifest is not None or records):
+                raise MemoryIntegrityError("memory manifest does not match the stored records")
+        return records
 
     def verify_all(self, soul_hash: str) -> bool:
         """校验某灵魂的全部记忆是否被篡改。"""
-        rows = self._storage.query(
-            "SELECT memory, seal FROM memories WHERE soul_hash=? ORDER BY seq",
-            (soul_hash,),
-        )
-        for mem_json, seal in rows:
-            mem = json.loads(mem_json)
-            if not self.guardian.verify_memory(mem, seal, soul_hash):
-                return False
+        try:
+            self.verified_records(soul_hash)
+        except MemoryIntegrityError:
+            return False
         return True
+
+    def souls_with_memories(self) -> List[str]:
+        return [
+            row[0] for row in self._storage.query(
+                "SELECT soul_hash FROM memory_manifests "
+                "UNION SELECT soul_hash FROM memories"
+            )
+        ]
 
 
 class MemoryInalienability:
@@ -230,8 +320,8 @@ class Agent:
             "action_history": self.action_history,
         }
         self._storage.execute(
-            "INSERT OR REPLACE INTO agent_state (soul_hash, state, updated_at) "
-            "VALUES (?, ?, ?)",
+            "INSERT INTO agent_state (soul_hash, state, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT (soul_hash) DO UPDATE SET state=excluded.state, updated_at=excluded.updated_at",
             (self.soul_hash, json.dumps(state, ensure_ascii=False), time.time()),
         )
 

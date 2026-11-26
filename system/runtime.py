@@ -16,6 +16,7 @@
 import base64
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -43,6 +44,7 @@ from .ledger import (
     HistoryLedger,
     EconomicReserve,
     SnapshotRegistry,
+    default_world_data_dir,
     derive_soul_hash,
     is_hex64,
     merkle_root,
@@ -123,7 +125,7 @@ def _resolve_storage_backend() -> str:
     return backend if backend in _STORAGE_BACKENDS else "sqlite"
 
 
-def _build_redis_session_store():
+def _build_redis_session_store(world_id: str):
     """构造 Redis 会话存储；redis-py 缺失或连接失败时返回 None（调用方降级）。"""
     try:
         import redis
@@ -137,7 +139,8 @@ def _build_redis_session_store():
     except Exception as e:  # pragma: no cover - 连接失败降级
         print(f"[runtime] Redis 连接失败（{e}），会话降级 SQLite")
         return None
-    return RedisSessionStore(client)
+    namespace = os.path.basename(default_world_data_dir(world_id))
+    return RedisSessionStore(client, key_prefix=f"soul:session:{namespace}")
 
 
 class World:
@@ -150,7 +153,10 @@ class World:
         initial_oracles: Optional[List[str]] = None,
         cluster: Optional[ClusterConfig] = None,
         genesis_seed: Optional[int] = None,
+        governance_keys: Optional[Dict[str, bytes]] = None,
     ):
+        if not isinstance(world_id, str) or not world_id.strip():
+            raise ValueError("world_id must be a nonempty string")
         # cluster=None → 单机形态：不监听、不探测、不广播，行为与接线前一致
         self.cluster = cluster
         self.local_dc = cluster.local_dc if cluster is not None else "dc_local"
@@ -203,6 +209,7 @@ class World:
         )
         # 存储后端：STORAGE 环境变量（sqlite/memory/redis/postgres），默认 sqlite
         self.storage_backend = _resolve_storage_backend()
+        data_dir = data_dir or default_world_data_dir(world_id)
         if self.storage_backend == "postgres":
             self.storage = Storage(data_dir=data_dir, backend="postgres")
         else:
@@ -210,6 +217,12 @@ class World:
                 self.storage_backend if self.storage_backend in ("sqlite", "memory") else "sqlite"
             )
             self.storage = Storage(data_dir=data_dir, backend=ledger_backend)
+        self.history = HistoryLedger(storage=self.storage)
+        try:
+            self._bind_world_storage(genesis_seed)
+        except Exception:
+            self.storage.close()
+            raise
         # 并发保护：ThreadingHTTPServer 多线程下 tick/spawn 串行化，防状态竞态
         self._lock = threading.Lock()
 
@@ -247,15 +260,16 @@ class World:
 
         # ---- 系统层真实组件（持久化）----
         self.soul_ledger = SoulLedger(storage=self.storage)
-        self.history = HistoryLedger(storage=self.storage)
         self.economy = EconomicReserve(
             storage=self.storage, authorization=self.authorization
         )
-        for o in initial_oracles or ["oracle_a", "oracle_b", "oracle_c"]:
+        for o in initial_oracles if initial_oracles is not None else ["oracle_a", "oracle_b", "oracle_c"]:
             self.economy.register_oracle(o)
         self.snapshot_registry = SnapshotRegistry(storage=self.storage)
         self.memory_vault = MemoryVault(storage=self.storage)
-        self.consensus = ConsensusNetwork(storage=self.storage)
+        self.consensus = ConsensusNetwork(
+            storage=self.storage, trusted_keys=governance_keys, world_id=world_id,
+        )
         self.governance = Governance(network=self.consensus)
         # 缺点接通 2：TcpTransport 挂载到共识网络（地平线一 E，端点为静态清单）
         # 监听地址必须与对外声明的端点一致：默认 port=0 会让内核随机分配，
@@ -278,7 +292,7 @@ class World:
         if self.storage_backend == "memory":
             self.session_store = MemorySessionStore()
         elif self.storage_backend == "redis":
-            self.session_store = _build_redis_session_store() or SqliteSessionStore(self.storage)
+            self.session_store = _build_redis_session_store(world_id) or SqliteSessionStore(self.storage)
         else:
             self.session_store = SqliteSessionStore(self.storage)
         # 密钥后端：redis/postgres 为生产形态，走云 KMS 抽象（未注入 client 时文件降级）
@@ -408,6 +422,7 @@ class World:
         self._restore_fork_registry_from_ledger()
 
         self._bootstrap_genesis()
+        self._restore_agents()
         # 地平线二接线：创世完成后再接集群——Intra-DC 快环需要已注册的共识节点
         self._wire_cluster()
 
@@ -514,8 +529,12 @@ class World:
             return {"op": "pong", "node_id": self.node_id}
 
         def op_vote(source: str, payload: Dict) -> Dict:
+            try:
+                signature = base64.b64decode(payload.get("signature", ""), validate=True)
+            except (TypeError, ValueError):
+                return {"op": "vote_ack", "accepted": False}
             accepted = self.consensus.receive_vote(
-                str(payload.get("proposal_id", "")), source, bool(payload.get("approve"))
+                str(payload.get("proposal_id", "")), source, payload.get("approve"), signature,
             )
             return {"op": "vote_ack", "accepted": accepted}
 
@@ -649,19 +668,42 @@ class World:
         return hid
 
     # ---- 创世装配 ----
+    def _bind_world_storage(self, requested_seed: Optional[int]) -> None:
+        with self.storage.transaction():
+            if self.storage.backend == "postgres":
+                self.storage.execute("LOCK TABLE meta IN SHARE ROW EXCLUSIVE MODE")
+            rows = dict(self.storage.query(
+                "SELECT key, value FROM meta WHERE key IN ('world_id', 'genesis_seed')"
+            ))
+            if not self.history.validate_chain():
+                raise ValueError("world history failed integrity validation")
+            genesis = [
+                event for _, event, _ in self.history.chain
+                if event.get("event") in ("genesis", "genesis_commitment")
+            ]
+            if rows.get("world_id", self.world_id) != self.world_id or any(
+                event.get("world_id") != self.world_id for event in genesis
+            ):
+                raise ValueError("storage belongs to a different or mixed world")
+            first_commitment = next(
+                (event for event in genesis if event.get("event") == "genesis_commitment"), {}
+            )
+            stored_seed = int(rows.get("genesis_seed", first_commitment.get(
+                "genesis_seed", self.genesis_seed
+            )))
+            if requested_seed is not None and int(requested_seed) != stored_seed:
+                raise ValueError("genesis seed does not match the existing world")
+            self.genesis_seed = stored_seed
+            for key, value in (("world_id", self.world_id), ("genesis_seed", str(stored_seed))):
+                if key not in rows:
+                    self.storage.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (key, value))
+
     def _bootstrap_genesis(self) -> None:
         """组装创世所需全部组件，真实调用 GenesisCondition.initiate_genesis。"""
         # 注册 ≥3 独立共识节点（治理公理十：去中心化）
         for i in range(3):
             self.consensus.register_node(f"node_{i:03d}", signature=None)
         # 创世区块
-        genesis_block = self.history.append(
-            {
-                "event": "genesis",
-                "world_id": self.world_id,
-                "timestamp": time.time(),
-            }
-        )
         # ---- 第负一章 · 混沌 + R4「公示即执行」的真实生产者 ----
         # 此前 commitment() 只在宪法层与巡检脚本里被当作纯函数调用：
         # system/ 创世路径从未调用它，审计器不消费它，账本里也没有锚点，
@@ -669,15 +711,31 @@ class World:
         # 此处把承诺哈希真正算出来、公示进 world_config、并锚进哈希链账本，
         # 使第三方可用 commitment(seed) 独立重算并与账本锚点比对。
         self.physics_commitment = self.immutable_rule.commitment(seed=self.genesis_seed)
-        genesis_commitment_block = self.history.append(
-            {
-                "event": "genesis_commitment",
-                "world_id": self.world_id,
-                "physics_commitment": self.physics_commitment,
-                "genesis_seed": self.genesis_seed,
-                "timestamp": time.time(),
-            }
-        )
+        with self.storage.transaction():
+            if self.storage.backend == "postgres":
+                self.storage.execute("LOCK TABLE history IN SHARE ROW EXCLUSIVE MODE")
+            anchors = {}
+            for _, event, block in self.history.chain:
+                if event.get("event") in ("genesis", "genesis_commitment"):
+                    anchors.setdefault(event["event"], (event, block))
+            if "genesis" not in anchors:
+                genesis_block = self.history.append({
+                    "event": "genesis", "world_id": self.world_id,
+                })
+            else:
+                genesis_block = anchors["genesis"][1]
+            anchored = anchors.get("genesis_commitment")
+            if anchored is None:
+                genesis_commitment_block = self.history.append({
+                    "event": "genesis_commitment",
+                    "world_id": self.world_id,
+                    "physics_commitment": self.physics_commitment,
+                    "genesis_seed": self.genesis_seed,
+                })
+            else:
+                if anchored[0].get("physics_commitment") != self.physics_commitment:
+                    raise ValueError("physics commitment does not match stored genesis")
+                genesis_commitment_block = anchored[1]
         # R4 两侧必须由同一次计算产生且相等：
         #   published_commitment —— 公示给外部世界的值
         #   ledger_commitment    —— 账本锚定的值
@@ -712,6 +770,49 @@ class World:
         }
         self.genesis_completed = self.genesis_condition.initiate_genesis(genesis_config)
 
+    def _restore_agents(self) -> None:
+        agents = {}
+        positions = {}
+        ticks = []
+        for _, event, _ in self.history.chain:
+            if event.get("event") == "spawn":
+                agents[event["soul"]] = event.get("personality")
+            elif event.get("event") == "move":
+                positions[event["soul"]] = event["position"]
+            elif event.get("event") == "tick":
+                ticks.append(event)
+                for action in event.get("actions", []):
+                    agents.setdefault(action["soul"], None)
+        for soul, personality in agents.items():
+            if self.soul_ledger.exists(soul):
+                self._activate_agent(soul, personality, positions.get(soul, [0.0, 0.0, 0.0]))
+        for event in ticks:
+            self.temporal_substrate.global_clock = max(
+                self.temporal_substrate.global_clock, event["tick"]
+            )
+            for action in event.get("actions", []):
+                self._event_seq = max(self._event_seq, action["order_seq"])
+                if "hlc" in action:
+                    self.hlc.receive(HlcTimestamp.from_dict(action["hlc"]))
+                self.causal_closure.link_cause(
+                    f"act:{action['soul']}:{event['tick']}", [f"spawn:{action['soul']}"],
+                )
+
+    def _activate_agent(self, soul_hash: str, personality: Optional[Dict], position) -> Agent:
+        agent = Agent(
+            soul_hash, personality=personality, memory_vault=self.memory_vault,
+            storage=self.storage,
+        )
+        self.existence_axiom.bring_into_existence(
+            soul_hash, cause="GENESIS", initial_state={"alive": True}, location=position,
+        )
+        self.causal_closure.link_cause(f"spawn:{soul_hash}", ["GENESIS"])
+        self.npcs[soul_hash] = agent
+        self._invalidate_npc_cache()
+        self._register_position(soul_hash, position)
+        self.aoi_tracker.set_aoi(soul_hash, position)
+        return agent
+
     # ---- 世界演化 ----
     def spawn_agent(
         self,
@@ -730,41 +831,26 @@ class World:
         derived = derive_soul_hash(genesis_proof)
         if soul_hash is None:
             soul_hash = derived
-        if not is_hex64(soul_hash):
-            return None
-        if derived is not None and derived != soul_hash:
+        if not is_hex64(soul_hash) or derived != soul_hash:
             return None  # 提供的 soul_hash 与公钥指纹不一致
+        if personality is not None and not isinstance(personality, dict):
+            return None
         with self._lock:
             # 已存在则直接返回，不覆盖
             if soul_hash in self.npcs:
                 return self.npcs[soul_hash]
-            # 1. 灵魂确权（SHA-256 公钥指纹，持久化到 SQLite）
-            if not self.soul_ledger.exists(soul_hash):
-                if self.soul_ledger.register_soul(genesis_proof) != soul_hash:
-                    return None
-            # 2. 存在公理：创生（需因果 + 位置）
-            self.existence_axiom.bring_into_existence(
-                soul_hash,
-                cause="GENESIS",
-                initial_state={"alive": True},
-                location=[0.0, 0.0, 0.0],
-            )
-            # 3. 因果闭包：创生事件挂到创世
-            self.causal_closure.link_cause(f"spawn:{soul_hash}", ["GENESIS"])
-            # 4. 智能体实例
-            agent = Agent(
-                soul_hash,
-                personality=personality,
-                memory_vault=self.memory_vault,
-                storage=self.storage,
-            )
-            self.npcs[soul_hash] = agent
-            self._invalidate_npc_cache()
-            # 空间索引注册：创生于原点 [0,0,0]
-            self._register_position(soul_hash, [0.0, 0.0, 0.0])
-            # 地平线二：AOI 关注域注册 + 分片归属
-            self.aoi_tracker.set_aoi(soul_hash, [0.0, 0.0, 0.0])
-            return agent
+            try:
+                with self.storage.transaction():
+                    if not self.soul_ledger.exists(soul_hash):
+                        if self.soul_ledger.register_soul(genesis_proof) != soul_hash:
+                            return None
+                    self.history.append({
+                        "event": "spawn", "soul": soul_hash, "personality": personality,
+                    })
+            except Exception:
+                self.soul_ledger.souls.pop(soul_hash, None)
+                raise
+            return self._activate_agent(soul_hash, personality, [0.0, 0.0, 0.0])
 
     def tick(self) -> Dict:
         """推进世界一个 tick：时间 + 决策 + 事件传导 + 历史追加。
@@ -776,53 +862,55 @@ class World:
         地平线二：每 tick 检查分区状态 + 纪元推进。
         """
         with self._lock:
-            clock = self.temporal_substrate.tick()
-            # 账户抽象：低频维护——每 100 tick 清理一次过期会话密钥
-            if int(clock) % 100 == 0:
-                self.account_abstraction.cleanup_expired()
+            clock = self.temporal_substrate.global_clock + 1
             events = []
             seq = self._event_seq
-            n = len(self.npcs)
-            # Gas 预算：均分到各 agent，防止单个 agent 死循环/无限递归锁死线程
-            per_agent = max(1, self.tick_budget // n) if n > 0 else self.tick_budget
+            souls = self._sorted_npcs()
+            per_agent = max(1, self.tick_budget // max(1, len(souls)))
+            previous = {}
+            try:
+                with self.storage.transaction():
+                    if clock % 100 == 0:
+                        self.account_abstraction.cleanup_expired()
+                    for soul in souls:
+                        agent = self.npcs[soul]
+                        previous[soul] = (dict(agent.needs), len(agent.action_history))
+                        meter = GasMeter(budget=per_agent, timeout_ms=self.tick_timeout_ms)
+                        try:
+                            action = agent.decide_next_action({"tick": clock, "gas_meter": meter})
+                        except GasExceeded:
+                            action = "gas_exhausted"
+                        seq += 1
+                        with self._hlc_lock:
+                            hlcts = self.hlc.send()
+                        events.append({
+                            "tick": clock, "order_seq": seq, "node_id": self.node_id,
+                            "hlc": hlcts.to_dict(), "soul": soul, "action": action,
+                        })
+                        agent.save_state()
+                    self.history.append({"event": "tick", "tick": clock, "actions": events})
+            except Exception:
+                for soul, (needs, history_length) in previous.items():
+                    agent = self.npcs[soul]
+                    agent.needs.update(needs)
+                    del agent.action_history[history_length:]
+                raise
+            self.temporal_substrate.tick()
+            self._event_seq = seq
             # 地平线二：分区检测 + 纪元推进
             self.partition_guard.guard(self._probed_nodes())
             epoch_sync = self.interdc_consensus.tick()
             # 跨 DC 同步只入队，不在此处发任何网络包（否则 WAN 延迟进入 tick）
             self._defer_cluster_sync(list(epoch_sync.get("target_dcs") or []))
-            # 确定性全序：按 soul_hash 字典序，杜绝顺序漂移
-            for soul in self._sorted_npcs():
-                agent = self.npcs[soul]
-                meter = GasMeter(budget=per_agent, timeout_ms=self.tick_timeout_ms)
-                try:
-                    action = agent.decide_next_action(
-                        {"tick": clock, "gas_meter": meter}
-                    )
-                except GasExceeded:
-                    # Gas 耗尽 → 跳过该 agent（无状态副作用，保证不锁死线程）
-                    action = "gas_exhausted"
-                seq += 1
-                with self._hlc_lock:
-                    hlcts = self.hlc.send()
-                event = {
-                    "tick": clock,
-                    "order_seq": seq,
-                    "node_id": self.node_id,
-                    "hlc": hlcts.to_dict(),
-                    "soul": soul,
-                    "action": action,
-                }
-                events.append(event)
+            for event in events:
+                soul = event["soul"]
                 # 因果闭包：行动以智能体存在为因
                 self.causal_closure.link_cause(f"act:{soul}:{clock}", [f"spawn:{soul}"])
                 # 地平线二：分区降级记录
                 if self.partition_guard.in_partition:
                     self.partition_guard.record_operation(
-                        {"op": "tick_action", "soul": soul, "action": action}
+                        {"op": "tick_action", "soul": soul, "action": event["action"]}
                     )
-            self._event_seq = seq
-            if events:
-                self.history.append({"event": "tick", "tick": clock, "actions": events})
             return {"tick": clock, "events": events}
 
     # ---- 空间索引（地基 A）----
@@ -870,6 +958,9 @@ class World:
             return False
         prev = self.positions.get(soul_hash)
         new_pos = [float(p) for p in pos]
+        if not all(math.isfinite(p) for p in new_pos):
+            return False
+        self.history.append({"event": "move", "soul": soul_hash, "position": new_pos})
         self._register_position(soul_hash, new_pos)
         # 地平线二：更新 AOI 中心
         self.aoi_tracker.set_aoi(soul_hash, new_pos)
@@ -1033,7 +1124,7 @@ class World:
         self,
         change: Dict,
         proposer: str,
-        ballot: Optional[Dict] = None,
+        proposal_id: Optional[str] = None,
     ) -> Dict:
         """
         第负一章 · 无极：分叉出一个新世界，并把分叉凭证锚进哈希链账本。
@@ -1046,23 +1137,36 @@ class World:
         fail-closed：公投未达 ≥2/3 时不产生凭证，也不写入账本。
         父世界的常数在本方法内不被触碰（R1：分叉是复制，不是升级）。
         """
-        before = len(self.immutable_rule.fork_registry)
-        approved = self.immutable_rule.propose_amendment(change, proposer, ballot)
-        if not approved or len(self.immutable_rule.fork_registry) <= before:
-            return {"status": "fork_rejected", "reason": "no fork record produced"}
-        record = self.immutable_rule.fork_registry[-1]
-        block_hash = self.history.append(
-            {
+        if not isinstance(proposal_id, str):
+            return {"status": "fork_rejected", "reason": "approved proposal required"}
+        with self._lock, self.storage.transaction():
+            if self.storage.backend == "postgres":
+                self.storage.execute("LOCK TABLE history IN SHARE ROW EXCLUSIVE MODE")
+            ballot = self.consensus.approved_ballot(
+                proposal_id, {"type": "fork_world", "changes": change}, proposer,
+            )
+            if not ballot or any(
+                event.get("event") == "world_fork" and event.get("proposal_id") == proposal_id
+                for _, event, _ in self.history.chain
+            ):
+                return {"status": "fork_rejected", "reason": "unused approved proposal required"}
+            self.immutable_rule.fork_registry.clear()
+            self._restore_fork_registry_from_ledger()
+            before = len(self.immutable_rule.fork_registry)
+            approved = self.immutable_rule.propose_amendment(change, proposer, ballot)
+            if not approved or len(self.immutable_rule.fork_registry) <= before:
+                return {"status": "fork_rejected", "reason": "no fork record produced"}
+            record = self.immutable_rule.fork_registry[-1]
+            block_hash = self.history.append({
                 "event": "world_fork",
                 "world_id": self.world_id,
+                "proposal_id": proposal_id,
                 "fork_id": record.get("fork_id"),
                 "parent_world_id": record.get("parent_world_id"),
                 "parent_commitment": record.get("parent_commitment"),
                 "child_commitment": record.get("child_commitment"),
                 "parent_untouched": record.get("parent_untouched"),
-                "timestamp": time.time(),
-            }
-        )
+            })
         return {"status": "forked", "block_hash": block_hash, "record": record}
 
     def branch_space(self) -> Dict:

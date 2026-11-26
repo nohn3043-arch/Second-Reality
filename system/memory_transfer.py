@@ -417,22 +417,16 @@ class MemoryTransferChannel:
         """从本世界记忆库取出待迁移记忆。seq 作为稳定 memory_id。"""
         if not self._vault:
             raise TransferError("no_vault", "本世界未装配记忆库，无法导出记忆")
-        rows = self._vault._storage.query(
-            "SELECT seq, memory, seal, ts FROM memories WHERE soul_hash=? ORDER BY seq",
-            (soul_hash,),
-        )
+        from .agent_engine import MemoryIntegrityError
+        try:
+            rows = self._vault.verified_records(soul_hash)
+        except MemoryIntegrityError as exc:
+            raise TransferError("corrupt_memory", "本地记忆封存或清单校验失败，拒绝导出") from exc
         items: List[Dict] = []
-        for seq, memory_json, seal, ts in rows:
+        for seq, content, seal, ts in rows:
             memory_id = str(seq)
             if user_selected_ids is not None and memory_id not in user_selected_ids:
                 continue
-            try:
-                content = json.loads(memory_json)
-            except Exception:
-                # 坏数据不静默丢弃，明确拒绝——否则"迁移成功"是假的
-                raise TransferError(
-                    "corrupt_memory", f"本地记忆 seq={seq} 不是合法 JSON，拒绝导出"
-                )
             items.append(
                 {
                     "memory_id": memory_id,

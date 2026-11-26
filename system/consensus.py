@@ -34,9 +34,17 @@ class ConsensusNetwork:
     """共识网络：节点注册 + 提案 + 公投计票（≥2/3），持久化可审计。"""
 
     def __init__(
-        self, storage: Optional[Storage] = None, data_dir: Optional[str] = None
+        self, storage: Optional[Storage] = None, data_dir: Optional[str] = None,
+        *, trusted_keys: Optional[Dict[str, bytes]] = None, world_id: str = "",
     ):
         self._storage = storage or Storage(data_dir=data_dir)
+        self.world_id = world_id
+        self._trusted_keys = dict(trusted_keys or {})
+        if any(
+            not isinstance(node, str) or not node or not isinstance(key, bytes) or len(key) != 32
+            for node, key in self._trusted_keys.items()
+        ) or len(set(self._trusted_keys.values())) != len(self._trusted_keys):
+            raise ValueError("each trusted node requires its own Ed25519 public key")
         self._storage.execute(
             "CREATE TABLE IF NOT EXISTS nodes ("
             "node_id TEXT PRIMARY KEY, signature TEXT, registered_at REAL)"
@@ -49,6 +57,11 @@ class ConsensusNetwork:
         self._storage.execute(
             "CREATE TABLE IF NOT EXISTS votes ("
             "proposal_id TEXT, node_id TEXT, approve INTEGER, ts REAL, "
+            "PRIMARY KEY (proposal_id, node_id))"
+        )
+        self._storage.execute(
+            "CREATE TABLE IF NOT EXISTS proposal_voters ("
+            "proposal_id TEXT NOT NULL, node_id TEXT NOT NULL, public_key TEXT NOT NULL, "
             "PRIMARY KEY (proposal_id, node_id))"
         )
         self._storage.execute(
@@ -78,25 +91,15 @@ class ConsensusNetwork:
         """声明本节点对外可达地址（静态清单；本地部署无需公网发现）。"""
         self.endpoints[node_id] = endpoint
 
-    def receive_vote(self, proposal_id: str, node_id: str, approve: bool) -> bool:
+    def receive_vote(
+        self, proposal_id: str, node_id: str, approve: bool, signature: Optional[bytes] = None,
+    ) -> bool:
         """远端传输解码后投递的投票消息（真联机入站口）。
 
         与本地 vote() 共用同一张 votes 表与计票逻辑，只是消息来源不同——
         由 transport.send 扇出、对端解码后回传。
         """
-        if node_id not in self.nodes:
-            return False
-        rows = self._storage.query(
-            "SELECT proposal_id FROM proposals WHERE proposal_id=?", (proposal_id,)
-        )
-        if not rows:
-            return False
-        self._storage.execute(
-            "INSERT OR REPLACE INTO votes (proposal_id, node_id, approve, ts) "
-            "VALUES (?, ?, ?, ?)",
-            (proposal_id, node_id, 1 if approve else 0, time.time()),
-        )
-        return True
+        return self.vote(proposal_id, node_id, approve, signature)
 
     def heartbeat(self, node_id: str) -> bool:
         """节点活性探测：注入 transport 时走真实 ping；否则以本地注册表为凭。
@@ -145,24 +148,46 @@ class ConsensusNetwork:
         验签失败拒绝注册；若均未提供（创世引导），签名标记为 unverified
         占位，不冒充真实签名。endpoint 为可选的静态对端地址（本地部署清单）。
         """
-        if not node_id or node_id in self.nodes:
+        if not isinstance(node_id, str) or not node_id:
             return False
-        if signature is not None and pubkey is not None:
+        if signature is None and pubkey is None:
+            sig = "unverified:" + _sha256(node_id)
+        elif signature is not None and self._trusted_keys.get(node_id) == pubkey and pubkey:
             if not verify_signature(pubkey, node_id.encode("utf-8"), signature):
                 return False  # 签名无效，拒绝注册
             sig = base64.b64encode(signature).decode("ascii")
         else:
-            # 创世引导：明确标记未验签，不冒充真实签名
-            sig = "unverified:" + _sha256(node_id)
+            return False
+        with self._storage.transaction():
+            if self._storage.backend == "postgres":
+                self._storage.execute("LOCK TABLE nodes IN SHARE ROW EXCLUSIVE MODE")
+            current = self._storage.query("SELECT signature FROM nodes WHERE node_id=?", (node_id,))
+            if current:
+                if sig.startswith("unverified:") or not (current[0][0] or "").startswith("unverified:"):
+                    return False
+                self._storage.execute("UPDATE nodes SET signature=? WHERE node_id=?", (sig, node_id))
+            else:
+                self._storage.execute(
+                    "INSERT INTO nodes (node_id, signature, registered_at) VALUES (?, ?, ?)",
+                    (node_id, sig, time.time()),
+                )
         self.nodes[node_id] = sig
         if endpoint:
             self.endpoints[node_id] = endpoint
-        self._storage.execute(
-            "INSERT OR REPLACE INTO nodes (node_id, signature, registered_at) "
-            "VALUES (?, ?, ?)",
-            (node_id, sig, time.time()),
-        )
         return True
+
+    def verified_nodes(self) -> Dict[str, bytes]:
+        verified = {}
+        for node, sig in self._storage.query("SELECT node_id, signature FROM nodes"):
+            key = self._trusted_keys.get(node)
+            if key is not None and sig and not sig.startswith("unverified:"):
+                try:
+                    signature = base64.b64decode(sig, validate=True)
+                except ValueError:
+                    continue
+                if verify_signature(key, node.encode("utf-8"), signature):
+                    verified[node] = key
+        return verified
 
     def node_count(self) -> int:
         return len(self.nodes)
@@ -175,45 +200,89 @@ class ConsensusNetwork:
         proposal_id = _sha256(
             f"{proposer}|{json.dumps(action, sort_keys=True)}|{time.time()}"
         )[:16]
-        self._storage.execute(
-            "INSERT INTO proposals (proposal_id, action, proposer, created_at, status) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (
-                proposal_id,
-                json.dumps(action, ensure_ascii=False),
-                proposer,
-                time.time(),
-                "open",
-            ),
-        )
+        with self._storage.transaction():
+            electorate = self.verified_nodes()
+            if len(electorate) < 3 or proposer not in electorate:
+                return ""
+            self._storage.execute(
+                "INSERT INTO proposals (proposal_id, action, proposer, created_at, status) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (proposal_id, json.dumps(action, ensure_ascii=False), proposer, time.time(), "open"),
+            )
+            for node, key in electorate.items():
+                self._storage.execute(
+                    "INSERT INTO proposal_voters (proposal_id, node_id, public_key) VALUES (?, ?, ?)",
+                    (proposal_id, node, base64.b64encode(key).decode("ascii")),
+                )
         return proposal_id
 
-    def vote(self, proposal_id: str, node_id: str, approve: bool) -> bool:
-        """已注册节点对提案投票。非注册节点无权投票。"""
-        if node_id not in self.nodes:
+    def vote_message(self, proposal_id: str, node_id: str, approve: bool) -> bytes:
+        return json.dumps(
+            ["nohn:governance-vote:v1", self.world_id, proposal_id, node_id, approve],
+            ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")
+
+    def _proposal(self, proposal_id: str, lock: bool = False) -> list:
+        sql = "SELECT status, action, proposer FROM proposals WHERE proposal_id=?"
+        if lock and self._storage.backend == "postgres":
+            sql += " FOR UPDATE"
+        return self._storage.query(sql, (proposal_id,))
+
+    def vote(
+        self, proposal_id: str, node_id: str, approve: bool, signature: Optional[bytes] = None,
+    ) -> bool:
+        """仅接受提案登记选民签署的选票。"""
+        if not isinstance(approve, bool) or not isinstance(signature, bytes):
             return False
-        rows = self._storage.query(
-            "SELECT proposal_id FROM proposals WHERE proposal_id=?", (proposal_id,)
-        )
-        if not rows:
-            return False
-        self._storage.execute(
-            "INSERT OR REPLACE INTO votes (proposal_id, node_id, approve, ts) "
-            "VALUES (?, ?, ?, ?)",
-            (proposal_id, node_id, 1 if approve else 0, time.time()),
-        )
+        with self._storage.transaction():
+            proposal = self._proposal(proposal_id, lock=True)
+            if not proposal or proposal[0][0] != "open":
+                return False
+            rows = self._storage.query(
+                "SELECT public_key FROM proposal_voters WHERE proposal_id=? AND node_id=?",
+                (proposal_id, node_id),
+            )
+            key = self._trusted_keys.get(node_id)
+            if not rows or key is None or base64.b64decode(rows[0][0]) != key:
+                return False
+            if not verify_signature(key, self.vote_message(proposal_id, node_id, approve), signature):
+                return False
+            prior = self._storage.query(
+                "SELECT approve FROM votes WHERE proposal_id=? AND node_id=?",
+                (proposal_id, node_id),
+            )
+            if prior:
+                return prior[0][0] == int(approve)
+            self._storage.execute(
+                "INSERT INTO votes (proposal_id, node_id, approve, ts) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (proposal_id, node_id) DO NOTHING",
+                (proposal_id, node_id, int(approve), time.time()),
+            )
         return True
 
+    def _tally(self, proposal_id: str) -> tuple:
+        return self._storage.query(
+            "SELECT COUNT(*), COALESCE(SUM(v.approve), 0) FROM proposal_voters p "
+            "LEFT JOIN votes v ON v.proposal_id=p.proposal_id AND v.node_id=p.node_id "
+            "WHERE p.proposal_id=?", (proposal_id,),
+        )[0]
+
     def approval_rate(self, proposal_id: str) -> float:
-        """赞成率 = 赞成票 / 全部节点数（含弃权者，弃权计入反对）。"""
-        total = self.node_count()
-        if total == 0:
-            return 0.0
-        rows = self._storage.query(
-            "SELECT approve FROM votes WHERE proposal_id=?", (proposal_id,)
-        )
-        approves = sum(1 for r in rows if r[0] == 1)
-        return approves / total
+        """赞成率 = 赞成票 / 提案登记选民数（含弃权者）。"""
+        total, approves = self._tally(proposal_id)
+        return approves / total if total >= 3 else 0.0
+
+    def approved_ballot(self, proposal_id: str, action: Dict, proposer: str) -> Optional[Dict]:
+        rows = self._proposal(proposal_id)
+        if not rows:
+            return None
+        status, saved_action, saved_proposer = rows[0]
+        if status != "passed" or proposer != saved_proposer or json.loads(saved_action) != action:
+            return None
+        total, approves = self._tally(proposal_id)
+        if total < 3 or approves / total < CONSENSUS_THRESHOLD:
+            return None
+        return {"eligible": total, "approve": approves, "reject": total - approves}
 
     def has_consensus(self, proposal_id: str) -> bool:
         """是否达成 ≥2/3 全球公投共识。"""
@@ -221,12 +290,21 @@ class ConsensusNetwork:
 
     def close_proposal(self, proposal_id: str) -> str:
         """关闭提案并返回最终状态（passed / rejected）。"""
-        passed = self.has_consensus(proposal_id)
-        status = "passed" if passed else "rejected"
-        self._storage.execute(
-            "UPDATE proposals SET status=? WHERE proposal_id=?", (status, proposal_id)
-        )
-        return status
+        with self._storage.transaction():
+            rows = self._proposal(proposal_id, lock=True)
+            if not rows:
+                return "not_found"
+            status, action, proposer = rows[0]
+            if status != "open":
+                if status == "passed" and not self.has_consensus(proposal_id):
+                    return "unverified"
+                return status
+            status = "passed" if self.has_consensus(proposal_id) else "rejected"
+            self._storage.execute(
+                "UPDATE proposals SET status=? WHERE proposal_id=?", (status, proposal_id)
+            )
+            self.log_governance(json.loads(action), proposer, status)
+            return status
 
     # ---- 治理日志（审计追溯）----
     def log_governance(self, action: Dict, actor: str, verdict: str) -> None:
@@ -283,6 +361,8 @@ class Governance:
             self._log(action, actor, "rejected_single_entity")
             return None
         proposal_id = self.network.create_proposal(action, actor)
+        if not proposal_id:
+            return None
         self._log(action, actor, f"proposed:{proposal_id}")
         return proposal_id
 
@@ -293,10 +373,7 @@ class Governance:
         """
         if not proposal_id:
             return False
-        passed = self.network.has_consensus(proposal_id)
-        self.network.close_proposal(proposal_id)
-        self._log({}, proposal_id, "passed" if passed else "rejected_no_consensus")
-        return passed
+        return self.network.close_proposal(proposal_id) == "passed"
 
     def validate_governance_action(
         self, action: Dict, actor: str, proposal_id: Optional[str] = None
@@ -308,6 +385,9 @@ class Governance:
         """
         if proposal_id is None:
             return self.propose_governance_action(action, actor)
+        rows = self.network._proposal(proposal_id)
+        if not rows or json.loads(rows[0][1]) != action or rows[0][2] != actor:
+            return False
         return self.finalize_governance_action(proposal_id)
 
     def amend_base_rule(
@@ -319,19 +399,9 @@ class Governance:
         )
 
     def _is_single_entity(self, actor: str) -> bool:
-        """单一实体判定：节点数不足 3、或 actor 未注册为共识节点时视为单点。
-
-        创世引导例外：节点数 < 3 时，允许创世者（第一个注册节点）
-        直接执行治理操作（如添加初始节点），不经过公投。
-        非创世者在引导期仍被拒绝。
-        """
-        if self.network.node_count() < 3:
-            # 创世引导期：只有第一个注册节点（创世者）可操作
-            nodes = list(self.network.nodes.keys())
-            if nodes and actor == nodes[0]:
-                return False  # 创世者豁免
-            return True
-        return actor not in self.network.nodes
+        """有效治理至少要求三个验签节点，发起者也须登记在册。"""
+        verified = self.network.verified_nodes()
+        return len(verified) < 3 or actor not in verified
 
     def _log(self, action: Dict, actor: str, verdict: str) -> None:
         record = {

@@ -270,7 +270,7 @@ class SessionManager:
           credential_vault  若提供，则额外校验 token 中绑定的 pubkey_fingerprint
                             对应凭证未被吊销（/credentials/revoke 后即时失效）。
         """
-        if not access_token:
+        if not isinstance(access_token, str) or not access_token:
             return None
         # 剥离标准Bearer头
         if access_token.startswith("Bearer "):
@@ -286,7 +286,7 @@ class SessionManager:
             data = json.loads(payload.decode("utf-8"))
         except Exception:
             return None
-        if not self._verify_sig(payload, sig, key_id=data.get("kid", "")):
+        if not isinstance(data, dict) or not self._verify_sig(payload, sig, key_id=data.get("kid", "")):
             return None
         if data.get("exp", 0) < time.time():
             return None

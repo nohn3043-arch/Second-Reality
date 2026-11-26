@@ -38,6 +38,7 @@ from constitution_rules import (
     CONSENSUS_THRESHOLD,
 )
 from system.runtime import World
+from system.keys import generate_user_keypair, sign_with_device
 
 _passed = 0
 _failed = 0
@@ -53,8 +54,29 @@ def check(name, cond, detail=""):
         print(f"  [FAIL] {name}" + (f" - {detail}" if detail else ""))
 
 
-def fresh_world(seed=None, world_id="frames-probe"):
-    return World(world_id, data_dir=None, genesis_seed=seed)
+def fresh_world(seed=None, world_id="frames-probe", data_dir=None):
+    nodes = {f"node_{i:03d}": generate_user_keypair() for i in range(3)}
+    world = World(
+        world_id, data_dir=data_dir, genesis_seed=seed,
+        governance_keys={node: pair["pubkey"] for node, pair in nodes.items()},
+    )
+    for node, pair in nodes.items():
+        signature = sign_with_device(pair["secret"], node.encode("utf-8"))
+        assert world.consensus.register_node(node, signature, pair["pubkey"])
+    return world, nodes
+
+
+def vote_on_fork(world, nodes, change, approvals):
+    proposer = next(iter(nodes))
+    action = {"type": "fork_world", "changes": change}
+    proposal = world.governance.propose_governance_action(action, proposer)
+    for index, (node, pair) in enumerate(nodes.items()):
+        approve = index < approvals
+        message = world.consensus.vote_message(proposal, node, approve)
+        signature = sign_with_device(pair["secret"], message)
+        assert world.consensus.vote(proposal, node, approve, signature)
+    world.governance.finalize_governance_action(proposal)
+    return proposer, proposal
 
 
 def verdict(report, attr):
@@ -92,7 +114,7 @@ def main():
 
     # ---- [3] R4 is really executed ----
     print("[3] R4 published-as-executed - the producer actually runs")
-    world = fresh_world(seed=42)
+    world, nodes = fresh_world(seed=42)
     published = world.physics.get("published_commitment")
     anchored = world.physics.get("ledger_commitment")
     check("world carries a real commitment (producer present)", bool(published))
@@ -140,16 +162,20 @@ def main():
     check("no forks yet", space0["fork_count"] == 0)
 
     parent_constants = dict(world.immutable_rule.physics_constants)
-    rejected = world.fork_world({"gravity": 3.7}, "proposer", {"approve": 1, "reject": 9})
+    change = {"gravity": 3.7}
+    proposer, proposal = vote_on_fork(world, nodes, change, approvals=1)
+    rejected = world.fork_world(change, proposer, proposal)
     check("referendum below 2/3 is fail-closed",
           rejected["status"] == "fork_rejected", rejected["status"])
     check("no ledger block written on rejection",
           all(not (isinstance(e, dict) and e.get("event") == "world_fork")
               for _t, e, _b in world.history.chain))
 
-    approved = world.fork_world(
-        {"gravity": 3.7}, "proposer", {"eligible": 100, "approve": 80, "reject": 20})
+    proposer, proposal = vote_on_fork(world, nodes, change, approvals=2)
+    approved = world.fork_world(change, proposer, proposal)
     check("referendum >= 2/3 forks a child", approved["status"] == "forked")
+    check("a referendum can be used only once",
+          world.fork_world(change, proposer, proposal)["status"] == "fork_rejected")
     space1 = world.branch_space()
     child_id = approved["record"]["fork_id"]
     check("fork record is anchored in the ledger", space1["fork_count"] == 1)
@@ -208,16 +234,17 @@ def main():
           verdict(report, "conservation_law"))
 
     # inject a broken ledger entry: supply with no reserve behind it
-    world.economy._ledger["__broken__"] = {
-        "owner_soul": "0" * 64, "total_supply": 1000.0, "reserve_amount": 0.0,
-    }
+    world.storage.execute(
+        "INSERT INTO reserve (asset_id, owner_soul, total_supply, reserve_amount, updated_at) "
+        "VALUES (?, ?, ?, ?, ?)", ("__broken__", "0" * 64, 1000.0, 0.0, 0.0),
+    )
     check("a supply with no backing is detected",
           world.conservation_residual() > tol,
           f"residual={world.conservation_residual()}")
     broken = SecondPerspectiveAuditor()._audit_conservation_law(world)
     check("audit flips to FAILED once the law is broken",
           broken["verdict"].startswith("FAILED"), broken["verdict"])
-    del world.economy._ledger["__broken__"]
+    world.storage.execute("DELETE FROM reserve WHERE asset_id=?", ("__broken__",))
     check("residual returns to 0 after repair", world.conservation_residual() == 0.0)
 
     # ---- [9] No regression across the whole audit ----
@@ -245,23 +272,26 @@ def main():
     tmp_dir = tempfile.mkdtemp(prefix="frames-wuji-")
     os.environ["STORAGE"] = "sqlite"   # the real scenario: a persistent ledger
     try:
-        w1 = World("durable-world", data_dir=tmp_dir)
-        first = w1.fork_world({"gravity": 3.7}, "proposer",
-                              {"eligible": 100, "approve": 90, "reject": 10})
+        w1, nodes = fresh_world(world_id="durable-world", data_dir=tmp_dir)
+        change = {"gravity": 3.7}
+        proposer, proposal = vote_on_fork(w1, nodes, change, approvals=3)
+        first = w1.fork_world(change, proposer, proposal)
         first_id = first["record"].get("fork_id")
         check("first fork is numbered 001", str(first_id).endswith("fork-001"), str(first_id))
         w1.close()
 
         # A new process against the same ledger: the registry must be rebuilt
         # from the chain, otherwise the id sequence restarts and collides.
-        w2 = World("durable-world", data_dir=tmp_dir)
+        w2 = World("durable-world", data_dir=tmp_dir,
+                   governance_keys={node: pair["pubkey"] for node, pair in nodes.items()})
         space = w2.branch_space()
         check("branch space survives the restart", space["fork_count"] == 1,
               f"fork_count={space['fork_count']}")
         check("restored registry is flagged as derived, not fabricated",
               w2.immutable_rule.fork_registry[0].get("restored_from_ledger") is True)
-        second = w2.fork_world({"gravity": 3.8}, "proposer",
-                               {"eligible": 100, "approve": 90, "reject": 10})
+        change = {"gravity": 3.8}
+        proposer, proposal = vote_on_fork(w2, nodes, change, approvals=3)
+        second = w2.fork_world(change, proposer, proposal)
         second_id = second["record"].get("fork_id")
         check("second fork increments instead of colliding",
               second_id != first_id and str(second_id).endswith("fork-002"),

@@ -500,14 +500,16 @@ class SecondPerspectiveAuditor:
         if getattr(world_instance, "central_brain", None) is not None:
             result["brain_present"] = True
         npcs = getattr(world_instance, "npcs", {}) or {}
-        npcs = npcs.values() if isinstance(npcs, dict) else npcs
-        scripted = sum(1 for npc in npcs if hasattr(npc, "_is_scripted") and npc._is_scripted())
-        if scripted == 0:
+        npcs = list(npcs.values() if isinstance(npcs, dict) else npcs)
+        if not result["brain_present"]:
+            result["verdict"] = "FAILED - 缺失中央大脑"
+        elif not npcs:
+            result["verdict"] = "PENDING - 尚无 NPC 样本"
+        elif all(callable(getattr(npc, "_is_scripted", None)) and not npc._is_scripted() for npc in npcs):
             result["will_independent"] = True
-        if result["brain_present"] and result["will_independent"]:
-            result["verdict"] = "PASS - NPC 独立意志成立"
-        elif result["verdict"] == "PENDING":
-            result["verdict"] = "FAILED - 存在被脚本绑定的 NPC 或缺失中央大脑"
+            result["verdict"] = "PASS - NPC 样本通过脚本绑定检查"
+        else:
+            result["verdict"] = "FAILED - NPC 缺少自主行为证据或已绑定脚本"
         return result
 
     def _audit_visual_style(self, world_instance) -> Dict:
@@ -560,22 +562,21 @@ class SecondPerspectiveAuditor:
         result = {"memory_system": False, "exportable": False,
                   "tampering_free": False, "verdict": "PENDING"}
         mem = getattr(world_instance, "memory_integrity", None)
-        if mem is not None:
-            result["memory_system"] = True
-            if hasattr(mem, "export_memory"):
-                result["exportable"] = True
-            # 真实校验：全量灵魂记忆完整性无一篡改
-            vault = getattr(mem, "memory_vault", None)
-            ledger = getattr(world_instance, "soul_ledger", None)
-            souls = list(getattr(ledger, "souls", {}).keys()) if ledger else []
-            if vault is not None and hasattr(vault, "verify_all"):
-                result["tampering_free"] = all(vault.verify_all(s) for s in souls)
-            else:
-                result["tampering_free"] = True  # 无记忆库即无篡改
-        if result["memory_system"] and result["exportable"] and result["tampering_free"]:
-            result["verdict"] = "PASS - 记忆归数字生命所有"
-        elif result["verdict"] == "PENDING":
-            result["verdict"] = "FAILED - 记忆被篡改或保护机制缺失"
+        vault = getattr(mem, "memory_vault", None)
+        result["memory_system"] = callable(getattr(vault, "verify_all", None))
+        result["exportable"] = callable(getattr(mem, "export_memory", None))
+        if not (result["memory_system"] and result["exportable"]):
+            result["verdict"] = "FAILED - 记忆保护组件缺失"
+            return result
+        inventory = getattr(vault, "souls_with_memories", None)
+        souls = inventory() if callable(inventory) else []
+        if not souls:
+            result["verdict"] = "PENDING - 尚无可核验的记忆记录"
+        elif all(vault.verify_all(soul) for soul in souls):
+            result["tampering_free"] = True
+            result["verdict"] = "PASS - 记忆封存与清单一致"
+        else:
+            result["verdict"] = "FAILED - 记忆记录或清单校验失败"
         return result
 
     def _audit_world_perpetuity(self, world_instance) -> Dict:
@@ -619,14 +620,16 @@ class SecondPerspectiveAuditor:
         """审计第十条：反中心化控制，无单点控制"""
         result = {"gov_system": False, "no_single_control": False, "verdict": "PENDING"}
         gov = getattr(world_instance, "governance", None)
-        if gov is not None:
-            result["gov_system"] = True
-            if hasattr(gov, "freeze_soul") and gov.freeze_soul("x", "op") is False:
-                result["no_single_control"] = True
-        if result["gov_system"] and result["no_single_control"]:
-            result["verdict"] = "PASS - 治理去中心化"
-        elif result["verdict"] == "PENDING":
-            result["verdict"] = "FAILED - 存在单点控制权"
+        verify = getattr(getattr(gov, "network", None), "verified_nodes", None)
+        if not callable(verify):
+            result["verdict"] = "FAILED - 缺少可审计的治理系统"
+            return result
+        result["gov_system"] = True
+        result["verified_nodes"] = len(verify())
+        if result["verified_nodes"] < 3:
+            result["verdict"] = "PENDING - 至少需要三个验签治理节点"
+        else:
+            result["verdict"] = "PENDING - 节点通过验签，运营主体独立性待核验"
         return result
 
     # ================================================================
@@ -657,13 +660,9 @@ class SecondPerspectiveAuditor:
             result["real_1to1_pegged"] = True
 
         # 真实校验：所有已发行锚定资产的储备率必须 ≥100%，否则即未足额 PoR
-        ledger = getattr(econ, "_ledger", {})
-        if hasattr(econ, "reserve_ratio_ok"):
-            result["proof_of_reserve"] = all(
-                econ.reserve_ratio_ok(aid) for aid in ledger
-            )
-        else:
-            result["proof_of_reserve"] = bool(getattr(econ, "proof_of_reserve", False))
+        report = getattr(econ, "proof_of_reserve_report", None)
+        assets = report() if callable(report) else []
+        result["proof_of_reserve"] = bool(assets) and all(asset["poR_ok"] for asset in assets)
 
         if getattr(econ, "redemption_right", False):
             result["redemption_right"] = True
@@ -680,8 +679,10 @@ class SecondPerspectiveAuditor:
 
         required = ["real_1to1_pegged", "proof_of_reserve",
                     "redemption_right", "no_unilateral_fee", "asset_schema_bound"]
-        if all(result[k] for k in required) and result["oracle_sources"] >= 3:
-            result["verdict"] = "PASS - 符合现实 1:1 互通标准"
+        if not assets and result["verdict"] == "PENDING":
+            result["verdict"] = "PENDING - 尚无可核验的锚定资产"
+        elif all(result[k] for k in required) and result["oracle_sources"] >= 3:
+            result["verdict"] = "PENDING - 本地账面足额，现实储备与结算待核验"
         elif result["verdict"] == "PENDING":
             result["verdict"] = "FAILED - 存在未满足的合规项"
         return result
@@ -841,7 +842,6 @@ class SecondPerspectiveAuditor:
             storage=iso_storage,
             recovery_manager=iso_recovery,
         )
-        iso_consensus = ConsensusNetwork(storage=iso_storage)
 
         # 随机唯一 soul_hash（不与生产碰撞）
         rand_suffix = secrets.token_hex(24)
@@ -928,14 +928,18 @@ class SecondPerspectiveAuditor:
         except Exception:
             result["kms_managed"] = False
 
-        # 6. 共识节点真实签名：register_node 接受 pubkey 参数
+        # 6. 共识节点真实签名：在隔离账本上核对受信任节点确实通过验签
         try:
-            import inspect
-            params = inspect.signature(iso_consensus.register_node).parameters
-            if "pubkey" in params:
-                pubkey = generate_user_keypair()["pubkey"].hex()
-                node_id = iso_consensus.register_node("test-node", pubkey)
-                result["node_real_signature"] = bool(node_id)
+            from system.keys import sign_with_device
+            identity = generate_user_keypair()
+            pubkey = identity["pubkey"]
+            node = "test-node"
+            iso_consensus = ConsensusNetwork(storage=iso_storage, trusted_keys={node: pubkey})
+            signature = sign_with_device(identity["secret"], node.encode("utf-8"))
+            result["node_real_signature"] = (
+                iso_consensus.register_node(node, signature, pubkey)
+                and iso_consensus.verified_nodes().get(node) == pubkey
+            )
         except Exception:
             result["node_real_signature"] = False
 

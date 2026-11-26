@@ -233,7 +233,7 @@ Select the storage backend via the `STORAGE` environment variable before running
 
 | STORAGE | Ledger | Session | Use Case |
 |---|---|---|---|
-| `sqlite` (default) | On-disk SQLite (`.world_data/`) | Same database as ledger | Single machine / demo |
+| `sqlite` (default) | On-disk SQLite (`.world_data/world-<SHA-256 of world_id>/`) | Same database as ledger | Single machine / demo |
 | `memory` | In-process `:memory:` (no disk) | In-memory dict | Testing / stateless demo |
 | `redis` | Local SQLite | Redis (requires `pip install redis`; falls back to SQLite if absent) | Multi-instance shared sessions |
 | `postgres` | PostgreSQL via psycopg2 (DSN from `DATABASE_URL` or `pg_dsn`) | SQLite | Large-scale ledger — requires the driver, does not silently fall back |
@@ -327,7 +327,12 @@ Use the audited reference world directly — see "Programmatic Launch" above. Pr
 
 ### C. API Integration (REST + WebSocket)
 
-Key endpoints: `GET /health`, `GET /world`, `POST /world/tick`, `GET /world/snapshot`, `GET /audit`, `GET /audit/full`, `POST /agent/spawn`, `POST /protocol/validate`, `/auth/*` (challenge → issue → refresh → revoke, delayed-operation approve/cancel/process), `/credentials/*` (bind / list / revoke), `/aa/*` (account abstraction: session-key issue / list / revoke / challenge / execute), `/keys/*` (signing-key list / rotate / revoke), `POST /identity/root/generate`, `/roaming/*` (world register / certificate issue / verify / map / mapping lookup), `/recovery/*` (initiate / guardian/add / approve / cancel / finalize), `/economy/*` (por / issue / deposit / redeem), and the persistent WebSocket stream `/ws/world`.
+Key endpoints: `GET /health`, `GET /world`, `POST /world/tick`, `POST /world/snapshot`, `GET /audit`, `GET /audit/full`, `POST /agent/spawn`, `POST /protocol/validate`, `/auth/*` (challenge → issue → refresh → revoke, delayed-operation approve/cancel/process), `/credentials/*` (bind / list / revoke), `/aa/*` (account abstraction: session-key issue / list / revoke / challenge / execute), `/keys/*` (signing-key list / rotate / revoke), `POST /identity/root/generate`, `/roaming/*` (world register / certificate issue / verify / map / mapping lookup), `/recovery/*` (initiate / guardian/add / approve / cancel / finalize), `/economy/*` (por / issue / deposit / redeem), and the persistent WebSocket stream `/ws/world`.
+
+- Register with a signed genesis declaration, then sign the login challenge with the registered private key to obtain a session. An optional public registration `personality` must match the signed declaration. Supply the access token in the WebSocket upgrade's `Authorization: Bearer ...` header.
+- HTTP issue and deposit return `503` pending a verified reserve settlement integration. Trusted local callers of `issue_pegged` must supply an explicit, fully funded `initial_reserve`.
+- To reopen a legacy single-world database, pass its directory as `data_dir` and use the original world ID. Mixed-world databases are rejected. Keep the same data directory and its memory seal key across restarts. Legacy memory seals establish a baseline from the surviving verified records.
+- Governance uses the distinct Ed25519 public keys passed as `governance_keys` to `World`. Nodes enroll by signing their node ID and sign each ballot using `vote_message`. Pass a finalized proposal ID to `fork_world` for the matching `{"type": "fork_world", "changes": ...}` action. Each proposal authorizes one fork.
 
 <strong>⚠ Production Hardening Notice</strong> — this is a reference implementation, not a turnkey production deployment. Before exposing any instance, operators MUST apply their own hardening. Known gaps an integrator is expected to close:
 
