@@ -9,3 +9,19 @@ __pycache__/
 world_card.json
 # 生图原始素材与备份（体积大、可再生；只入库 make_assets.py 产出的 demo/assets/）
 demo/assets_src/
+# 走查比对截图（单张 30-40MB，可再生：render_ui_previews / map_shot；不入库）
+demo/map_*.png
+demo/gt_*.png
+demo/sand_compare.png
+demo/map_enriched_compare.png
+demo/pixel_world_demo.png
+demo/pixel_world_player.png
+demo/player_anim_sheet.png
+demo/demo_1000.png
+demo/anime_test.png
+demo/test_screenshot.png
+demo/shot_*.png
+# 本地工具链与 3D 中间产物（Blender 发行包/解压目录、Hyper3D 生成中间件；体积巨大、非仓库内容）
+tools/blender/
+tools/blender-*.zip
+generated-3d/
