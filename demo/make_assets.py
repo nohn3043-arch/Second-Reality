@@ -178,12 +178,12 @@ def _art_char_layers(ch,font,col):
         for x in range(cw): gp[x,y]=row
     body=Image.new("RGBA",(cw,chh),(0,0,0,0))
     body.paste(grad,(0,0),sil)
-    # 深色粗描边
+    # 深色粗描边（5→3：用户反馈艺术字太粗，收细外描边）
     outl=Image.new("RGBA",(cw,chh),(0,0,0,0))
-    ImageDraw.Draw(outl).text((ox,oy),ch,(16,20,42,255),font=font,stroke_width=5*SS//2,stroke_fill=(16,20,42,255))
-    # 奶油色内圈（细 stroke，叠在深描边之上、身体之下）
+    ImageDraw.Draw(outl).text((ox,oy),ch,(16,20,42,255),font=font,stroke_width=3*SS//2,stroke_fill=(16,20,42,255))
+    # 奶油色内圈（3→2，同步收细）
     rim=Image.new("RGBA",(cw,chh),(0,0,0,0))
-    ImageDraw.Draw(rim).text((ox,oy),ch,(255,244,210,255),font=font,stroke_width=3*SS//2,stroke_fill=(255,244,210,255))
+    ImageDraw.Draw(rim).text((ox,oy),ch,(255,244,210,255),font=font,stroke_width=2*SS//2,stroke_fill=(255,244,210,255))
     # 顶部高光 / 底部暗缘（错位 silhouette，只在边绿露出）
     hi=Image.new("RGBA",(cw,chh),(0,0,0,0)); hi.paste((255,250,232,235),(0,0),_shift_mask(sil,0,-2))
     lo=Image.new("RGBA",(cw,chh),(0,0,0,0)); lo.paste((10,14,34,150),(0,0),_shift_mask(sil,0,3))
