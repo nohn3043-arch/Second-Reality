@@ -1,14 +1,15 @@
 # Nohn 虚拟世界法律层 — 全球经济统一标准 (Law Layer: Global Economic Unified Standard) V2.1
 # 定位：law 层四大模块（身份确权 / 通信协议 / 物理基准 / 合规细则）之「经济合规细则」
-# 核心目标：虚拟世界货币与现实 1:1 互通
+# 核心目标：为自愿接入锚定清结算的世界定义现实储备与交易规则
 
-> 本标准采用「现实锚定」模型：锚定类资产按 1:1 锚定现实储备，波动类资产按实时市值入账。
-> 因此本标准不采用浮动汇率；原 V2.0「汇率由市场自由形成、无强制定价」条款作废。
+> 宪法第九条的基础互通（`basic`）按通信、物理、真实性与身份标准准入。锚定清结算（`anchored_settlement`）另行申请，现有完整准入配置沿用锚定清结算校验。
+> 在获准的清结算范围内，锚定类资产按 1:1 锚定现实储备，波动类资产按实时市值入账。现实货币业务须满足 §1.3 的运营方责任。
+> 本标准的计价、发行、销毁、储备与赎回规则适用于获准清结算的资产。世界在地资产依 §1.2 管理。
 
 ## 1. 资产确权规范 (Asset Attestation)
 ### 1.1 现实资产接入 (Real-World Asset Onboarding)
 #### A. 稳定锚定资产（Stable-Pegged）
-- 【合规法币稳定币 / CBDC】：按发行储备 1:1 映射，纳入统一清结算链路，与所有资产无差别互通。
+- 【合规法币稳定币 / CBDC】：在获准的业务、资产和交易对手范围内，按发行储备 1:1 映射并纳入清结算。
 - 强制储备证明（PoR）：发行方须提供链上可验证的 1:1 储备证明，审计层实时校验；储备率 < 100% 即暂停兑换并公示。
 - 赎回权：持币人有权随时按 1:1 将锚定资产兑回现实法币；赎回通道必须常驻，不可由任何一方关停（违宪见宪法第十条）。
 
@@ -17,10 +18,16 @@
 - 总量锁定类（如 BTC 21,000,000 枚）仅作链上镜像记录，不赋予「价值不变」属性——其现实价格随市场浮动。
 
 ### 1.2 虚拟世界资产 (Virtual World Assets)
-- 【平台货币 / 积分 / 代币】：无论发行方、无论引擎，提交「发行总量 + 流通证明」后自动映射为 Nohn 标准资产，归属权绑定用户 `GlobalIdentity.soul_hash`，跨平台可转移、可通兑、可存储。
+- 【平台货币 / 积分 / 代币】：归属权绑定用户 `GlobalIdentity.soul_hash`。由所在世界维护资产记录和执行授权操作，用户可依《身份确权规范》§2.1 通过统一入口管理。纳入跨世界锚定清结算须由运营方单独申请，并逐项声明获准清结算的资产及规则。
 - 【NFT / 数字道具 / 元宇宙资产】：每项生成唯一 `ASSET_ID`，记录「创建者、属性、历史、权限」，全局唯一确权；复制即视为无效，彻底杜绝造假与盗用。
 
+### 1.3 现实货币业务的运营方责任 (Operator Responsibility for Real-Money Services)
+- 世界运营方拟开通使用现实货币的付款、充值、兑换、结算或提现业务，应根据业务性质和适用辖区，自行与有关政府主管部门或金融监管部门沟通，办理适用的许可、备案等手续，并按业务需要与银行或其他持牌金融机构落实合作。
+- 运营方应在满足适用要求后开通业务，并履行其对用户资金和交易的义务。对承诺按 1:1 兑回现实货币的锚定资产，适用足额储备、储备证明及赎回要求。
+- 协议准入校验其申请范围内的技术配置。现实货币业务资质、资金安排及结算能力由运营方按实际业务和适用辖区单独落实并接受核验。
+
 ## 2. 价值互通协议 (Universal Value Swap)
+- 本节适用于运营方主动申请且获准接入锚定清结算的资产。
 - 统一计价单位：`NOHN_POINT`（公理点）。
 - 与现实互通原则：
   - 锚定类资产 → 按 1:1 锚定现实储备；
@@ -54,15 +61,16 @@
 ---
 # Nohn Virtual World Law Layer — Global Economic Unified Standard V2.1
 # Positioning: the "economic compliance details" among the four law-layer modules (identity attestation / communication protocol / physics baseline / compliance details).
-# Core objective: virtual-world currency and real-world currency are 1:1 interoperable.
+# Core objective: define real-reserve and transaction rules for worlds that opt into anchored settlement.
 
-> This standard adopts a "real-world anchoring" model: anchored assets are pegged 1:1 to real reserves, while volatile assets are booked at real-time market value.
-> This standard therefore does not adopt floating exchange rates; the original V2.0 clause "exchange rates are freely formed by the market, with no mandatory pricing" is repealed.
+> Under Constitution Art. 9, basic interoperability (`basic`) requires communication, physics, reality, and identity compliance. Anchored settlement (`anchored_settlement`) is a separate application. Existing full-admission configurations retain the anchored-settlement checks.
+> Within the approved settlement scope, anchored assets are pegged 1:1 to real reserves and volatile assets are booked at real-time market value. Real-money services are subject to the operator obligations in §1.3.
+> The valuation, issuance, destruction, reserve, and redemption rules apply to assets admitted for settlement. World-local assets are managed under §1.2.
 
 ## 1. Asset Attestation
 ### 1.1 Real-World Asset Onboarding
 #### A. Stable-Pegged
-- [Compliant fiat stablecoins / CBDC]: mapped 1:1 against issuance reserves, integrated into the unified clearing and settlement path, and interoperable with all assets without discrimination.
+- [Compliant fiat stablecoins / CBDC]: mapped 1:1 against issuance reserves and admitted for clearing and settlement within the approved scope of services, assets, and counterparties.
 - Mandatory Proof-of-Reserve (PoR): the issuer must provide an on-chain verifiable 1:1 reserve proof, verified in real time by the audit layer; a reserve ratio < 100% suspends redemption and triggers public disclosure.
 - Redemption right: holders have the right to redeem anchored assets back into real fiat 1:1 at any time; the redemption channel must be permanent and may not be shut down by any single party (unconstitutional, see Constitution Art. 10).
 
@@ -71,10 +79,16 @@
 - Fixed-supply assets (e.g. BTC 21,000,000) are recorded only as on-chain mirrors and are not granted any "value-stable" property — their real-world price floats with the market.
 
 ### 1.2 Virtual World Assets
-- [Platform currencies / points / tokens]: regardless of issuer or engine, once the "total issuance + circulation proof" is submitted they are automatically mapped to Nohn standard assets, with ownership bound to the user's `GlobalIdentity.soul_hash`, transferable, convertible, and storable across platforms.
+- [Platform currencies / points / tokens]: ownership is bound to the user's `GlobalIdentity.soul_hash`. The holding world maintains the asset records and executes authorized operations. Users may manage their assets through a unified interface under Identity Attestation Standard §2.1. Cross-world anchored settlement requires a separate operator application that identifies eligible assets and their settlement rules.
 - [NFTs / digital props / metaverse assets]: each generates a unique `ASSET_ID` recording "creator, attributes, history, permissions", with globally unique attestation; duplication is deemed invalid, completely eliminating counterfeiting and misappropriation.
 
+### 1.3 Operator Responsibility for Real-Money Services
+- Before introducing payments, deposits, conversion, settlement, or withdrawals in real-world currency, the world operator must engage the relevant governmental or financial regulators directly. It must complete any licensing, filing, or other procedures applicable to its business and jurisdiction and arrange cooperation with banks or other licensed financial institutions as required by the service.
+- The operator may start the service once it meets the applicable requirements and must fulfill its obligations for customer funds and transactions. Assets promised to be redeemable 1:1 in real-world currency are subject to full reserve backing, proof of reserve, and redemption requirements.
+- Protocol admission validates technical configuration for the requested scope. The operator is responsible for obtaining and separately substantiating its real-money business qualifications, funding arrangements, and settlement capabilities for the relevant service and jurisdiction.
+
 ## 2. Universal Value Swap
+- This section applies to assets that operators have voluntarily submitted and that have been admitted for anchored settlement.
 - Unit of account: `NOHN_POINT` (axiom point).
 - Principles of real-world interoperability:
   - anchored assets → pegged 1:1 to real reserves;

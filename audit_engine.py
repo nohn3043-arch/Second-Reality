@@ -20,7 +20,14 @@ import base64
 from dataclasses import dataclass, asdict
 from typing import Dict, Any, List, Callable, Optional
 
-from constitution_rules import NOHN_LAW_AXIOMS, CONSENSUS_THRESHOLD, _safe_get
+from constitution_rules import (
+    NOHN_LAW_AXIOMS,
+    CONSENSUS_THRESHOLD,
+    EconomicBaseline,
+    MandatoryInteroperability,
+    _safe_get,
+    interoperability_scope,
+)
 from system.keys import derive_soul_hash_from_pubkey
 
 # ----------------------------------------------------------------------------
@@ -212,9 +219,14 @@ class AuditReport:
     def summary(self) -> str:
         lines = [f"=== Nohn 第二视角审计（{len(self.FIELDS)} 项维度）==="]
         failed = []
+        skipped = 0
         for attr, label in self.FIELDS:
             v = getattr(self, attr)
             verdict = self._verdict_of(v)
+            if str(verdict).startswith("NOT_REQUESTED"):
+                skipped += 1
+                lines.append(f"[N/A] {label}: {verdict}")
+                continue
             if self._is_pass(v):
                 mark = "[PASS]"
             elif str(verdict).startswith("FAILED"):
@@ -228,7 +240,7 @@ class AuditReport:
         if not failed:
             lines.append("Final Verdict: PASS - 符合 Nohn 统一标准（宪法 + law 层）")
         else:
-            lines.append(f"Final Verdict: FAILED - {len(failed)}/{len(self.FIELDS)} 项未通过")
+            lines.append(f"Final Verdict: FAILED - {len(failed)}/{len(self.FIELDS) - skipped} 项未通过")
             lines.append(f"未通过: {', '.join(failed)}")
         if isinstance(self.responsibility_account, dict):
             acct = self.responsibility_account
@@ -599,20 +611,33 @@ class SecondPerspectiveAuditor:
         return result
 
     def _audit_interoperability(self, world_instance) -> Dict:
-        """审计第九条：接入统一互操作协议（回测 law 四维度）"""
-        result = {"interop_system": False, "onboarded": False, "verdict": "PENDING"}
+        """按申请范围复查宪法第九条的配置准入。"""
+        config = getattr(world_instance, "world_config", {})
+        scope = interoperability_scope(config)
+        dimensions = MandatoryInteroperability().validate_dimensions(config)
+        failures = [dimension for dimension, passed in dimensions.items() if not passed]
+        result = {
+            "interop_system": False,
+            "onboarded": False,
+            "interoperability_scope": scope,
+            "failures": failures,
+            "verdict": "PENDING",
+        }
         interop = getattr(world_instance, "interoperability", None)
         if interop is not None:
             result["interop_system"] = True
-            cfg = getattr(world_instance, "world_config", None) or {}
-            if hasattr(interop, "on_board_world"):
+            if not failures and hasattr(interop, "on_board_world"):
                 try:
-                    result["onboarded"] = bool(interop.on_board_world(cfg))
+                    result["onboarded"] = bool(interop.on_board_world(config))
                 except Exception:
                     result["onboarded"] = False
         if result["interop_system"] and result["onboarded"]:
-            result["verdict"] = "PASS - 已接入互操作协议"
-        elif result["verdict"] == "PENDING":
+            result["verdict"] = f"PASS - 已通过 {scope} 范围的互操作准入"
+        elif scope is None:
+            result["verdict"] = "FAILED - 互操作申请范围无效"
+        elif failures:
+            result["verdict"] = f"FAILED - 准入配置未通过（{', '.join(failures)}）"
+        else:
             result["verdict"] = "FAILED - 未接入或被协议隔离"
         return result
 
@@ -637,10 +662,7 @@ class SecondPerspectiveAuditor:
     # ================================================================
 
     def _audit_economic_law(self, world_instance) -> Dict:
-        """
-        审计 law 层《全球经济统一标准》V2.1 合规：
-        检查世界是否真正做到了与现实 1:1 互通，而非空喊口号。
-        """
+        """审计已申请锚定清结算的世界的储备与赎回条件。"""
         result = {
             "real_1to1_pegged": False,
             "proof_of_reserve": False,
@@ -650,6 +672,10 @@ class SecondPerspectiveAuditor:
             "asset_schema_bound": False,
             "verdict": "PENDING"
         }
+
+        if interoperability_scope(getattr(world_instance, "world_config", {})) == "basic":
+            result["verdict"] = "NOT_REQUESTED - 未申请锚定清结算"
+            return result
 
         econ = getattr(world_instance, "economy", None)
         if econ is None:
@@ -667,9 +693,10 @@ class SecondPerspectiveAuditor:
         if getattr(econ, "redemption_right", False):
             result["redemption_right"] = True
 
-        result["oracle_sources"] = len(getattr(econ, "oracle_sources", []))
-        if result["oracle_sources"] < 3:
-            result["verdict"] = "FAILED - 预言机来源不足（需 ≥3）"
+        minimum_sources = NOHN_LAW_AXIOMS["oracle_min_sources"]
+        result["oracle_sources"] = EconomicBaseline.oracle_source_count(econ)
+        if result["oracle_sources"] < minimum_sources:
+            result["verdict"] = f"FAILED - 预言机来源不足（需 ≥{minimum_sources}）"
 
         if not getattr(econ, "unilateral_fee", True):
             result["no_unilateral_fee"] = True
@@ -681,7 +708,7 @@ class SecondPerspectiveAuditor:
                     "redemption_right", "no_unilateral_fee", "asset_schema_bound"]
         if not assets and result["verdict"] == "PENDING":
             result["verdict"] = "PENDING - 尚无可核验的锚定资产"
-        elif all(result[k] for k in required) and result["oracle_sources"] >= 3:
+        elif all(result[k] for k in required) and result["oracle_sources"] >= minimum_sources:
             result["verdict"] = "PENDING - 本地账面足额，现实储备与结算待核验"
         elif result["verdict"] == "PENDING":
             result["verdict"] = "FAILED - 存在未满足的合规项"

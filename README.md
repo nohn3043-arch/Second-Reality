@@ -36,6 +36,13 @@
   <li><strong>AR / edge access</strong> — an Edge SDK for device-credential login, AOI viewport sync, and cross-DC relocation, plus roaming, account-abstraction and key-rotation modules.</li>
 </ul>
 
+<p><strong>Cross-world interoperability goals</strong></p>
+<ul>
+  <li><strong>One digital identity.</strong> Users register once and use the same digital identity to enter participating virtual worlds.</li>
+  <li><strong>One place to manage assets across worlds.</strong> Users can view and manage the assets they own in worlds they have visited through a single interface. Each world records ownership of the assets it hosts and applies its own rules to operations on those assets.</li>
+  <li><strong>Two-way Agent roaming.</strong> With authorization, native Agents from participating platforms and worlds can enter other participating worlds, interact with local users and other Agents, and perform tasks permitted by the destination world.</li>
+</ul>
+
 <div align="center">
   <img src="assets/overview.png" alt="Second Reality Distributed System overview" width="100%" />
 </div>
@@ -273,15 +280,15 @@ Workload is pure CPU logical simulation (need state machine + SHA-256 hash chain
 - Economy with periodic UBI (every 10 ticks), wealth tax (every 30), inflation (every 50), and a wealth hard-cap rule; issuance is account-based, so the conservation identity is recomputable by a third party
 - `run_gui()` renders the live world with pygame (pause / speed control / agent inspection); `run_headless(n)` runs n ticks and prints statistics plus a **7-dimension self-assessment** — which is not the constitutional audit
 
-**Auditing the demo world** — `--audit` runs the Second Perspective Auditor against the simulated world. 22 of 25 dimensions pass; the three that fail are reported as-is rather than patched:
+**Auditing the demo world** — `--audit` runs the Second Perspective Auditor against the simulated world. Its legacy full-admission configuration includes these checks.
 
 | Dimension | Why it fails in the demo |
 |---|---|
 | Economic Law (1:1 peg) | The demo runs a closed virtual economy: no real-currency peg, no redemption channel, no oracles. |
-| Interoperability (Law IX) | The onboarding gate re-checks the economy, so a non-pegged world is isolated at the economy layer. |
+| Interoperability (Law IX) | The demo's legacy configuration is checked for anchored settlement. A world applying for basic interoperability declares `interoperability_scope: basic`. |
 | Identity Law (attestation) | The demo does not mint real Ed25519 keypairs (that lives in `system/keys.py`) and refuses to pass random bytes off as a public key — form-only compliance is not compliance. |
 
-Making those three pass means wiring in the real `system/` economy and key stack, not relaxing the verdict.
+Full admission requires the applicable economy and identity evidence.
 
 **Verification scripts** (all currently pass):
 
@@ -291,7 +298,7 @@ Making those three pass means wiring in the real `system/` economy and key stack
 | `tools/cluster_smoke.py` | 3-node local cluster: heartbeat, epoch broadcast, AOI replication, HLC convergence, migration handover, partition degradation & recovery | ~14s |
 | `tools/edge_smoke.py` | Edge device: credential enrollment, challenge login, AOI viewport deltas, nearest-DC routing, cross-DC relocation, revocation | <1s |
 | `tools/wiring_smoke.py` | Account abstraction (session-key issue → challenge → execute → constraints → revoke), key rotation (retired verifies / revoked kills tokens), identity root (Shamir 3-of-5 recovery), soul roaming (issue → tamper rejection → verify → map) | ~2s |
-| `tools/reality_smoke.py` | Reality baseline R1–R5 (genesis lock / global consistency / causal closure / published-as-executed / reaction-table completeness), the `reality` onboarding gate, referendum fail-closed behaviour, and fork-only amendment (parent world left untouched, child world locked) — 40 checks | <1s |
+| `tools/reality_smoke.py` | Reality baseline R1–R5, basic and anchored-settlement admission across the protocol, bridge and audit, fail-closed referendums, and fork-only amendment | <1s |
 | `tools/frames_smoke.py` | Primordial frames (Chapter &minus;1): the chapter self-audit (M1 discipline), the entropy seed entering the commitment, R4 **really executed** plus a regression probe proving the old hand-written literal now fails, the branch space rebuilt from the ledger, representation-layer isolation, the fairness form invariant, and the conservation law — including detection of a deliberately broken ledger, and fork ids staying unique across a restart — 56 checks | <1s |
 
 **Designing your own tests?** See **[VERIFICATION.md](VERIFICATION.md)** — a claim inventory, test interfaces, and test-design techniques for independent teams.
@@ -310,14 +317,16 @@ This base is a <strong>protocol guardian + reference implementation</strong>, no
 
 ### A. Protocol Participant (Self-hosted, Data Stays Local)
 
-Run a self-developed implementation compliant with the four standards. Validate before onboarding:
+Use an implementation that meets the Nohn standards for the requested scope. Set `world_config.interoperability_scope` to `basic` for identity, Agent visits, and authorized asset management. Basic admission checks communication, physics, reality, and identity.
 
 ```python
 from system.protocol import ProtocolValidator
-ok, failures = ProtocolValidator().validate(world_config)
-# ok=True  -> Join the Nohn network
-# ok=False -> Isolated at the failed layer
+
+basic_config = dict(world_config, interoperability_scope="basic")
+ok, failures = ProtocolValidator().validate(basic_config)
 ```
+
+For anchored settlement, declare `anchored_settlement` and supply the economy configuration. Legacy configurations without a scope use the complete checks, including economy. Admission applies to the requested scope. Operators introducing real-world currency must meet the applicable requirements and arrange their own regulatory and financial-institution coordination. See the [Global Economic Unified Standard](law/Global%20economic%20unified%20standard).
 
 <strong>Hard constraint</strong>: raw data (souls, assets, memories, world state) never leaves the data center. The protocol layer only exchanges verifiable proofs — hashes, signatures, Merkle roots, reserve proofs.
 

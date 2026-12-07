@@ -7,10 +7,10 @@
 # 只承载"规则"：公理常量 + 构成公理类 + 治理公理类。
 # 不承载审计引擎（audit_engine.py）、不承载系统实现（system/）、
 # 不承载演示运行时（virtual_world.py）。
-# 任何并网世界必须同时满足宪法与 law 层全部维度，否则在物理/协议/
-# 经济层被隔离。
+# 并网世界须满足宪法与 law 层在申请范围内的标准（第九条）。
 
 from typing import List, Dict, Any, Optional
+from collections.abc import Mapping
 import hashlib
 import json
 import uuid
@@ -40,9 +40,8 @@ except ImportError:
 # 本宪法（constitution_rules.py）定义世界构成公理与第一至十条治理公理；
 # law/ 目录（《全球经济统一标准》《身份确权规范》《通信协议规范》
 # 《物理基准规范》）是经本宪法授权的细化标准层，具有宪法级约束力。
-# 任何并网世界必须同时满足宪法与 law 层全部维度，否则在物理/协议/
-# 经济层被隔离。law 层的具体判定阈值以如下单一权威常量源为准，
-# 不得在其他位置重复硬编码物理常数。
+# 基础标准适用于所有并网世界，锚定清结算另行审查。
+# law 层的判定阈值以如下常量源为准。
 # ============================================================
 
 NOHN_LAW_AXIOMS = {
@@ -1012,44 +1011,64 @@ class SnapshotRegistry:
 # 第九条：互操作强制
 # ============================================================
 
+DEFAULT_INTEROPERABILITY_SCOPE = "anchored_settlement"
+INTEROPERABILITY_SCOPES = ("basic", DEFAULT_INTEROPERABILITY_SCOPE)
+
+
+def interoperability_scope(world_config: Dict) -> Optional[str]:
+    """解析申请范围。旧配置按完整准入校验，未识别的显式范围拒绝准入。"""
+    if not isinstance(world_config, Mapping):
+        return None
+    scope = world_config.get("interoperability_scope", DEFAULT_INTEROPERABILITY_SCOPE)
+    return scope if isinstance(scope, str) and scope in INTEROPERABILITY_SCOPES else None
+
+
 class MandatoryInteroperability:
-    """
-    任何并网世界必须遵循 Nohn 统一互操作协议
-    不符合协议的世界将在物理层被隔离，不可与 Nohn 生态交互
-    """
+    """任何并网世界都须满足 Nohn 基础标准，并按申请范围取得准入。"""
 
     def __init__(self):
         self.standard_vocabulary = UniversalVocabulary()
         self.physics_baseline = PhysicsBaseline()
         self.identity_protocol = IdentityProtocol()
-        self.economic_baseline = EconomicBaseline()   # 经济并网审查（law 全球经济标准）
+        self.economic_baseline = EconomicBaseline()
+
+    def validate_dimensions(self, world_config: Dict) -> Dict[str, bool]:
+        """
+        基础互通须通过通信、物理、真实性 R1–R5 与身份校验。
+        数字身份可跨世界复用，用户授权后可管理各世界的在地资产，
+        厂商 Agent 可按目标世界授权双向来访。
+        锚定清结算在此基础上另查经济维度，运营方承担现实货币业务的对接责任。
+        """
+        scope = interoperability_scope(world_config)
+        if scope is None:
+            return {"interoperability_scope": False}
+
+        physics = world_config.get("physics", {})
+        dimensions = {
+            "communication": self.standard_vocabulary.translatable(world_config.get("semantics", {})),
+            "physics": self.physics_baseline.aligned(physics),
+            "reality": self.physics_baseline.is_real(physics),
+            "identity": self.identity_protocol.compatible(world_config.get("identity", {})),
+        }
+        if scope == DEFAULT_INTEROPERABILITY_SCOPE:
+            dimensions["economy"] = self.economic_baseline.compliant(world_config.get("economy", {}))
+        return dimensions
 
     def on_board_world(self, world_config: Dict) -> bool:
-        """
-        新世界接入审查（宪法第九条 + law 层四维度，并网即查、不可事后补）：
-        1. 语义映射合规（通信协议规范）
-        2. 物理常数对齐（物理基准规范）
-        3. 身份协议兼容（身份确权规范）
-        4. 经济互通合规（全球经济统一标准）—— 缺此维度则无 1:1 现实锚定的世界混不进来
-        以上全部通过方可并网；任一失败立即在对应层隔离。
-        """
-        world_id = world_config.get("world_id", "unknown")
-        if not self.standard_vocabulary.translatable(world_config.get("semantics", {})):
-            self.isolate_world(world_id, layer="communication")
-            return False
-        if not self.physics_baseline.aligned(world_config.get("physics", {})):
-            self.isolate_world(world_id, layer="physics")
-            return False
-        if not self.identity_protocol.compatible(world_config.get("identity", {})):
-            self.isolate_world(world_id, layer="identity")
-            return False
-        if not self.economic_baseline.compliant(world_config.get("economy", {})):
-            self.isolate_world(world_id, layer="economy")
-            return False
+        """配置在申请范围内全部通过方可准入。"""
+        for layer, passed in self.validate_dimensions(world_config).items():
+            if not passed:
+                world_id = (
+                    world_config.get("world_id", "unknown")
+                    if isinstance(world_config, Mapping)
+                    else "unknown"
+                )
+                self.isolate_world(world_id, layer=layer)
+                return False
         return True
 
     def isolate_world(self, world_id: str, layer: str = "unknown") -> None:
-        """将不合规世界隔离出 Nohn 生态，禁止任何跨世界交互，并记录隔离层。"""
+        """记录导致申请范围未获准入的维度。"""
         # 记录隔离原因，便于审计追溯（占位：实际应写入隔离账本）
         pass
 
@@ -1089,7 +1108,7 @@ class PhysicsBaseline:
         - 必须显式声明 gravity、time_dilation、unit_scale（值由世界自定，不强制地球值）
         - no_dimensional_inflation 是硬约束，必须为 True
         """
-        if "gravity" not in physics:
+        if not isinstance(physics, Mapping) or "gravity" not in physics:
             return False
         if "time_dilation" not in physics:
             return False
@@ -1158,10 +1177,10 @@ class IdentityProtocol:
 
 
 class EconomicBaseline:
-    """经济互通基准 - 与现实 1:1 锚定审查（对齐 law 全球经济统一标准 V2.1）"""
+    """锚定清结算配置基准（见 law 全球经济统一标准）。"""
 
     def compliant(self, economy: Dict) -> bool:
-        """并网即查：锚定 1:1、PoR、赎回权、无单边费、资产绑灵魂、预言机≥3。"""
+        """校验 1:1 锚定、PoR、赎回、费用规则、资产绑定和预言机来源的声明。"""
         required = {
             "real_peg_1to1": True,
             "proof_of_reserve": True,
@@ -1170,11 +1189,17 @@ class EconomicBaseline:
             "asset_bound_to_soul": True,
         }
         for key, val in required.items():
-            if _safe_get(economy, key, None) != val:
+            if _safe_get(economy, key, None) is not val:
                 return False
-        if len(_safe_get(economy, "oracle_sources", [])) < int(NOHN_LAW_AXIOMS["oracle_min_sources"]):
-            return False
-        return True
+        return self.oracle_source_count(economy) >= NOHN_LAW_AXIOMS["oracle_min_sources"]
+
+    @staticmethod
+    def oracle_source_count(economy: Any) -> int:
+        """统计配置或运行时中已声明的不同预言机来源标识。"""
+        sources = _safe_get(economy, "oracle_sources", [])
+        if not isinstance(sources, (list, tuple)):
+            return 0
+        return len({source.strip() for source in sources if isinstance(source, str) and source.strip()})
 
 
 # ============================================================

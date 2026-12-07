@@ -14,9 +14,16 @@
 - `NOHN_STANDARD_GOVERNANCE`：治理/公投类
 - 任何厂商私有指令必须可映射到上表；无法映射者按 `NOHN_GENERIC_LOGIC` 处理。
 
+### 2.1 跨世界 Agent 来访 (Cross-World Agent Visits)
+- 基础互通世界须支持作为来源方和接待方，使各家原生 Agent 双向来访。来源方验证 Agent 标识并出具可核验的来源证明。目标世界依据公开的本地规则决定是否准入及可用能力。
+- 来访授权应绑定 Agent、来源世界、目标世界、允许的操作和有效期限，并支持撤销。目标世界在每次聊天、交互或任务请求时核验授权。Agent 代用户执行任务或访问用户数据时，还须取得用户在相应范围内的授权。
+- 目标世界按本地规则执行允许的操作，生成带请求标识、授权范围、操作结果和时间的可验证回执。授权到期或撤销后，目标世界应拒绝后续请求。
+- 参考实现应由 Agent Engine 保持 Agent 的身份与经授权的记忆连续性，并由第二视角引擎关联授权、动作和回执，供双方核验任务由谁发起、在哪里执行及结果如何。
+
 ## 3. 合规判定（供审计员校验）
 - 世界必须同时满足：① 跨世界消息使用 NOHN_MSG_LOGIC 标准信封；② 未知指令降级而非丢弃；③ 私有指令可映射到标准词表。
 - 任一不满足 → 通信合规审计 FAILED，隔离出 Nohn 生态。
+- 来访验收应覆盖双向来源验证、目标世界的逐次授权校验、越权或撤销后的拒绝及回执可追溯性。
 
 ---
 # Nohn Virtual World Law Layer — Communication Protocol Standard V2.1
@@ -35,6 +42,13 @@
 - `NOHN_STANDARD_GOVERNANCE`: governance / referendum class
 - Every vendor-private command must be mappable onto the table above; anything unmappable is handled as `NOHN_GENERIC_LOGIC`.
 
+### 2.1 Cross-World Agent Visits
+- A world participating in basic interoperability must support both origin and host roles, allowing native agents from different providers to visit in both directions. The origin verifies the agent identifier and provides verifiable evidence of origin. The host decides admission and permitted capabilities under its published local rules.
+- A visit grant binds the agent, origin world, host world, allowed actions, and expiry, and must support revocation. The host checks the grant for every chat, interaction, or task request. Acting on behalf of a user or accessing their data also requires the user's authorization for that scope.
+- The host executes allowed operations under its local rules and issues a verifiable receipt with the request identifier, authorized scope, outcome, and time. The host rejects subsequent requests after expiration or revocation.
+- The Agent Engine should maintain agent identity and authorized memory continuity in the reference implementation. The Second Perspective Engine should link authorization, actions, and receipts so both parties can verify who initiated a task, where it ran, and what happened.
+
 ## 3. Compliance Determination (for auditors)
 - A world must satisfy all three at once: (1) cross-world messages use the `NOHN_MSG_LOGIC` standard envelope; (2) unknown commands are downgraded rather than dropped; (3) private commands are mappable onto the standard vocabulary.
 - Any failure → communication compliance audit FAILED, and the world is isolated from the Nohn ecosystem.
+- Visit acceptance tests cover origin verification in both directions, per-request host authorization, rejection after scope violations or revocation, and receipt traceability.

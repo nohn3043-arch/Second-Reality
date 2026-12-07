@@ -20,6 +20,12 @@
 - `ASSET_ID`：格式 `ASSET-<chain>-<sha256(creator|timestamp|seq)>`，全局唯一，记录创建者/属性/历史/权限。
 - `nft_dna`：链上资产指纹（如 BTC `txid:index`），不可伪造、可链上核验，用于现实资产确权。
 
+### 2.1 跨世界资产管理 (Cross-World Asset Management)
+- 用户使用同一个 `soul_hash` 进入各并网世界，无需重复注册。世界可在验证身份后建立本地映射，用于执行本地权限和规则。
+- 用户可授权统一入口查看和管理自己在曾访问的并网世界所持有的资产。资产引用应包含所在世界标识和 `ASSET_ID`，由所在世界保管权威账本并执行实际操作。
+- 所在世界在每次查询或操作时核验用户授权及本地权限。跨世界接口交换必要的可验证摘要和结果回执。用户可撤回授权，撤回后停止相应查询或操作权限。
+- 资产的保管、转移和兑换依照所在世界的规则及适用的清结算范围。世界间的身份访问和资产管理授权本身不授予资产转移或兑换权限。
+
 ## 3. 记忆与身份连续性 (Memory & Identity Continuity)
 - 记忆归灵魂自身所有，可导出为标准记忆交换格式，跨世界迁移（宪法第七条 MemoryInalienability）。
 - 记忆不可被平台单方面篡改或选择性删除；任何篡改须被检测并公示。
@@ -27,6 +33,7 @@
 ## 4. 合规判定（供审计员校验）
 - 世界必须同时满足：① 身份为 SHA-256 64 个十六进制字符（256 bit）；② 平台无权撤销/重置；③ 支持跨世界迁移；④ 资产绑定 soul_hash；⑤ `soul_hash` 由公钥派生且服务端零明文凭证（密钥链路合规）。
 - 任一不满足 → 身份合规审计 FAILED，禁止接入 Nohn 生态。审计密钥链路时：账本全部灵魂公钥指纹一致 + identity 含私钥材料判 FAIL。
+- 基础互通的身份与资产验收应核对既有身份复用、用户授权与撤回、所在世界对资产操作的最终校验。
 
 ---
 # Nohn Virtual World Law Layer — Identity Attestation Standard V2.1
@@ -51,6 +58,12 @@
 - `ASSET_ID`: format `ASSET-<chain>-<sha256(creator|timestamp|seq)>`, globally unique, recording creator / attributes / history / permissions.
 - `nft_dna`: on-chain asset fingerprint (e.g. BTC `txid:index`), unforgeable and verifiable on-chain, used to attest real-world assets.
 
+### 2.1 Cross-World Asset Management
+- Users may enter interconnected worlds under the same `soul_hash` without registering again. After verifying the identity, a world may create a local mapping to enforce its permissions and rules.
+- Users may authorize a unified interface to view and manage the assets they hold in interconnected worlds they have visited. Each asset reference includes the world that holds it and its `ASSET_ID`. That world maintains the authoritative ledger and executes operations.
+- The holding world verifies the user's authorization and its local permissions for every query or operation. The cross-world interface exchanges necessary verifiable summaries and receipts. Users may withdraw authorization to end the corresponding access.
+- Each asset is held, transferred, or exchanged under the holding world's rules and the applicable settlement scope. Identity access and asset-management grants do not confer transfer or exchange rights.
+
 ## 3. Memory & Identity Continuity
 - Memory belongs to the soul itself; it can be exported in a standard memory exchange format and migrated across worlds (Constitution Art. 7, MemoryInalienability).
 - Memory may not be unilaterally altered or selectively deleted by any platform; any tampering must be detected and publicly disclosed.
@@ -58,3 +71,4 @@
 ## 4. Compliance Determination (for auditors)
 - A world must satisfy all five at once: (1) identity is SHA-256 with 64 hexadecimal characters (256 bit); (2) no platform has the right to revoke or reset it; (3) cross-world migration is supported; (4) assets are bound to `soul_hash`; (5) `soul_hash` is derived from the public key and the server holds zero plaintext credentials (key-chain compliance).
 - Any failure → identity compliance audit FAILED, and the world is barred from joining the Nohn ecosystem. When auditing the key chain: all soul public-key fingerprints in the ledger must agree, and any private-key material found in `identity` is judged FAIL.
+- Identity and asset acceptance for basic interoperability checks reuse of existing identities, user authorization and revocation, and the holding world's final validation of asset operations.

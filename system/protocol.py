@@ -2,8 +2,7 @@
 # ============================================================
 # 职责：把 law/ 目录的四份人读规范，固化为机器可读的 JSON Schema，
 #   并提供统一验证器。这是"多实现网络"互认的机器前提：
-#   任何第三方企业实现，只需提供符合下列 Schema 的 world_config，
-#   即可程序化通过并网审查（audit_engine / MandatoryInteroperability）。
+#   第三方实现可按申请范围提供 world_config，由宪法第九条校验接入配置。
 #
 # 单一权威来源：判定阈值仍引用 constitution_rules.NOHN_LAW_AXIOMS，
 #   本模块只做"契约序列化 + 校验编排"，不重复硬编码物理常数。
@@ -12,11 +11,10 @@
 from typing import Any, Dict, List, Tuple
 
 from constitution_rules import (
+    DEFAULT_INTEROPERABILITY_SCOPE,
+    INTEROPERABILITY_SCOPES,
+    MandatoryInteroperability,
     NOHN_LAW_AXIOMS,
-    PhysicsBaseline,
-    IdentityProtocol,
-    EconomicBaseline,
-    UniversalVocabulary,
 )
 
 # ---- 四份机器可读契约（JSON Schema，供第三方实现自检与文档生成）----
@@ -134,8 +132,22 @@ ECONOMY_SCHEMA: Dict[str, Any] = {
         "oracle_sources": {
             "type": "array",
             "minItems": NOHN_LAW_AXIOMS["oracle_min_sources"],
+            "items": {"type": "string", "minLength": 1},
+            "description": "Must identify at least the minimum number of distinct oracle sources.",
         },
     },
+}
+
+INTEROPERABILITY_SCOPE_SCHEMA: Dict[str, Any] = {
+    "title": "World interoperability scope (Constitution Art. 9)",
+    "type": "string",
+    "enum": list(INTEROPERABILITY_SCOPES),
+    "default": DEFAULT_INTEROPERABILITY_SCOPE,
+    "description": (
+        "Optional world_config.interoperability_scope. Both scopes require communication, "
+        "physics, reality, and identity. The anchored_settlement scope, also used when "
+        "the field is omitted, additionally requires economy."
+    ),
 }
 
 SCHEMAS: Dict[str, Dict[str, Any]] = {
@@ -144,54 +156,22 @@ SCHEMAS: Dict[str, Dict[str, Any]] = {
     "identity": IDENTITY_SCHEMA,
     "communication": COMMUNICATION_SCHEMA,
     "economy": ECONOMY_SCHEMA,
+    "interoperability_scope": INTEROPERABILITY_SCOPE_SCHEMA,
 }
 
 
-class ProtocolValidator:
-    """统一并网验证器：五维度逐一校验，返回 (是否通过, 失败维度列表)。"""
-
-    def __init__(self):
-        self.physics_baseline = PhysicsBaseline()
-        self.identity_protocol = IdentityProtocol()
-        self.economic_baseline = EconomicBaseline()
-        self.standard_vocabulary = UniversalVocabulary()
+class ProtocolValidator(MandatoryInteroperability):
+    """按宪法第九条校验申报范围。"""
 
     def validate(self, world_config: Dict) -> Tuple[bool, List[str]]:
-        """
-        校验一个世界配置是否满足 law 全部标准。失败维度按层隔离。
-
-        维度（5）：communication / physics / identity / economy / reality
-
-        变更说明（V3.0）：新增 reality 维度。主题「虚拟世界必须是一个真实的世界」
-        要求真实性成为准入门禁，而非可选装饰。此前通过但未声明 R1–R5 信号的
-        world_config 将在 reality 维度失败——这是预期行为（fail-closed），
-        不是回归：未声明不等于默认合规。
-        """
-        physics = world_config.get("physics", {})
-        failures: List[str] = []
-        if not self.standard_vocabulary.translatable(world_config.get("semantics", {})):
-            failures.append("communication")
-        if not self.physics_baseline.aligned(physics):
-            failures.append("physics")
-        if not self.physics_baseline.is_real(physics):
-            failures.append("reality")
-        if not self.identity_protocol.compatible(world_config.get("identity", {})):
-            failures.append("identity")
-        if not self.economic_baseline.compliant(world_config.get("economy", {})):
-            failures.append("economy")
-        return (len(failures) == 0, failures)
+        """返回申请范围是否通过与失败维度列表。"""
+        dimensions = self.validate_dict(world_config)
+        failures = [dimension for dimension, passed in dimensions.items() if not passed]
+        return not failures, failures
 
     def validate_dict(self, world_config: Dict) -> Dict[str, bool]:
-        """返回逐维度布尔结果，供审计/API 结构化消费。"""
-        physics = world_config.get("physics", {})
-        return {
-            "communication": self.standard_vocabulary.translatable(
-                world_config.get("semantics", {})),
-            "physics": self.physics_baseline.aligned(physics),
-            "reality": self.physics_baseline.is_real(physics),
-            "identity": self.identity_protocol.compatible(world_config.get("identity", {})),
-            "economy": self.economic_baseline.compliant(world_config.get("economy", {})),
-        }
+        """返回申请范围内各维度的布尔结果。"""
+        return self.validate_dimensions(world_config)
 
     def validate_reality_detail(self, world_config: Dict) -> Dict[str, bool]:
         """
@@ -205,4 +185,4 @@ class ProtocolValidator:
 
 __all__ = ["SCHEMAS", "ProtocolValidator",
            "PHYSICS_SCHEMA", "REALITY_SCHEMA", "IDENTITY_SCHEMA",
-           "COMMUNICATION_SCHEMA", "ECONOMY_SCHEMA"]
+           "COMMUNICATION_SCHEMA", "ECONOMY_SCHEMA", "INTEROPERABILITY_SCOPE_SCHEMA"]

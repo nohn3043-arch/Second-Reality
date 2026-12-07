@@ -12,21 +12,26 @@ executable. It covers:
   [3] R3 causal closure     an undeclared "no exogenous injection" channel is judged False
   [4] R4 published as executed  the commitment hash is recomputable by a third party; a mismatch is judged False
   [5] R5 reaction-table completeness  undeclared is judged False
-  [6] Gate                  the reality dimension enters ProtocolValidator without subsuming physics
+  [6] Gate                  reality, scoped admission, and consistent reports across entry points
   [7] Referendum            fail-closed / threshold / passage
   [8] Fork                  the parent world is not modified; the child is itself bound by R1
 
 Run: python tools/reality_smoke.py
 """
 import sys
+from types import SimpleNamespace
+
 sys.path.insert(0, ".")
 
+from audit_engine import AuditReport, SecondPerspectiveAuditor
+from compatibility_bridge import NohnCompatibilityBridge
 from constitution_rules import (
     ImmutableWorldRule,
+    MandatoryInteroperability,
     PhysicsBaseline,
     CONSENSUS_THRESHOLD,
 )
-from system.protocol import ProtocolValidator
+from system.protocol import ProtocolValidator, SCHEMAS
 
 _passed = 0
 _failed = 0
@@ -161,6 +166,74 @@ check("a non-Earth gravity is no longer rejected by physics",
       "reality comes from invariance, not from matching Earth")
 check("per-criterion localisation available",
       all(v is False for v in pv.validate_reality_detail(partial).values()))
+
+print("\n[6b] Interoperability scope and audit")
+constitution = MandatoryInteroperability()
+bridge = NohnCompatibilityBridge()
+auditor = SecondPerspectiveAuditor()
+no_economy = {key: value for key, value in full.items() if key != "economy"}
+basic = dict(no_economy, interoperability_scope="basic")
+anchored = dict(full, interoperability_scope="anchored_settlement")
+cases = [
+    ("basic passes without an economy block", basic, "basic", []),
+    ("basic still requires reality", dict(basic, physics=partial["physics"]), "basic", ["reality"]),
+    ("basic still requires identity", dict(basic, identity={}), "basic", ["identity"]),
+    ("anchored settlement passes with complete declarations", anchored, "anchored_settlement", []),
+    ("anchored settlement requires an economy block",
+     dict(no_economy, interoperability_scope="anchored_settlement"), "anchored_settlement", ["economy"]),
+    ("anchored settlement requires a reserve proof declaration",
+     dict(anchored, economy=dict(full["economy"], proof_of_reserve=False)),
+     "anchored_settlement", ["economy"]),
+    ("anchored settlement requires distinct oracle sources",
+     dict(anchored, economy=dict(full["economy"], oracle_sources=["a", "a", "b"])),
+     "anchored_settlement", ["economy"]),
+    ("anchored settlement rejects malformed oracle sources",
+     dict(anchored, economy=dict(full["economy"], oracle_sources=None)),
+     "anchored_settlement", ["economy"]),
+    ("omitted scope keeps complete legacy checks", full, "anchored_settlement", []),
+    ("legacy configurations without economy still fail", no_economy, "anchored_settlement", ["economy"]),
+    ("legacy configurations use the shared reality check", partial, "anchored_settlement", ["reality"]),
+    ("an unknown scope is rejected", dict(full, interoperability_scope="unknown"),
+     None, ["interoperability_scope"]),
+    ("an explicit null scope is rejected", dict(full, interoperability_scope=None),
+     None, ["interoperability_scope"]),
+]
+for label, config, scope, expected_failures in cases:
+    expected_pass = not expected_failures
+    protocol_result = pv.validate(config)
+    bridge_report = bridge.admit(config)
+    world = SimpleNamespace(world_config=config, interoperability=constitution)
+    audit_result = auditor._audit_interoperability(world)
+    check(
+        label,
+        protocol_result == (expected_pass, expected_failures)
+        and constitution.on_board_world(config) is expected_pass
+        and bridge_report["admitted"] is expected_pass
+        and bridge_report["failures"] == expected_failures
+        and bridge_report["dimensions"] == pv.validate_dict(config)
+        and bridge_report["interoperability_scope"] == scope
+        and bridge_report["stamp"]["interoperability_scope"] == scope
+        and audit_result["onboarded"] is expected_pass
+        and audit_result["failures"] == expected_failures
+        and audit_result["interoperability_scope"] == scope,
+        f"protocol={protocol_result}, bridge={bridge_report['verdict']}, audit={audit_result['verdict']}",
+    )
+
+basic_report = bridge.admit(basic)
+check("basic admission records settlement as unrequested",
+      "economy" not in basic_report["dimensions"]
+      and basic_report["details"]["economy"]["status"] == "NOT_REQUESTED")
+check("settlement scope is published in the schema",
+      SCHEMAS["interoperability_scope"]["enum"] == ["basic", "anchored_settlement"]
+      and SCHEMAS["interoperability_scope"]["default"] == "anchored_settlement")
+
+report = AuditReport()
+for field, _ in report.FIELDS:
+    setattr(report, field, {"verdict": "PASS"})
+report.economic_compliance = auditor._audit_economic_law(SimpleNamespace(world_config=basic))
+summary = report.summary()
+check("unrequested settlement is excluded from the audit verdict",
+      "[N/A] Economic Law" in summary and "Final Verdict: PASS" in summary)
 
 # -- [7] referendum -----------------------------------------------------
 print("\n[7] Global referendum")

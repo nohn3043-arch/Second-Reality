@@ -24,14 +24,14 @@
 
 import re
 import time
+from collections.abc import Mapping
 from typing import Any, Dict, List, Optional, Tuple
 
-from constitution import NOHN_LAW_AXIOMS, _safe_get
 from constitution_rules import (
-    PhysicsBaseline,
-    IdentityProtocol,
-    EconomicBaseline,
-    UniversalVocabulary,
+    NOHN_LAW_AXIOMS,
+    MandatoryInteroperability,
+    _safe_get,
+    interoperability_scope,
 )
 
 # 64 位 hex（SHA-256 指纹）的正则：soul_hash 结构校验的单一权威模式
@@ -74,14 +74,14 @@ class StandardVocabulary:
         return dict(self._map)
 
 
-class NohnCompatibilityBridge:
+class NohnCompatibilityBridge(MandatoryInteroperability):
     """
     海关模块：负责将旧世界的私有逻辑映射至 Nohn 骨架。
 
     v2.0 在 v1.0 的四个方法之外新增：
       - physics_details / identity_details / economy_details /
         communication_details / reality_details —— 逐条判据报告
-      - admit(world_config) —— 五维校验 + fail-closed 准入签章
+      - admit(world_config) —— 申请范围校验与准入记录
 
     校验口径与 system/protocol.py 的 ProtocolValidator 及
     audit_engine.py 的 SecondPerspectiveAuditor 同源（复用同一组宪法基类），
@@ -89,6 +89,7 @@ class NohnCompatibilityBridge:
     """
 
     def __init__(self, vocabulary: Optional[StandardVocabulary] = None) -> None:
+        super().__init__()
         # 向后兼容：默认实例预置 v1.0 的示例映射（VENDOR_A/B/C），
         # 未识别指令仍降维为 NOHN_GENERIC_LOGIC 并留痕；新厂商经
         # register_vendor() / StandardVocabulary.register() 追加。
@@ -101,10 +102,7 @@ class NohnCompatibilityBridge:
                 }
             )
         self.vocabulary = vocabulary
-        self.physics_baseline = PhysicsBaseline()
-        self.identity_protocol = IdentityProtocol()
-        self.economic_baseline = EconomicBaseline()
-        self.universal_vocabulary = UniversalVocabulary()
+        self.universal_vocabulary = self.standard_vocabulary
 
     # ------------------------------------------------------------
     # ① 语义清洗（向后兼容 v1.0：translate_intent 签名不变）
@@ -135,6 +133,8 @@ class NohnCompatibilityBridge:
 
     def physics_details(self, incoming_physics: Dict) -> Dict[str, bool]:
         """物理维度逐条判据（对齐 law/Physics baseline standard）。"""
+        if not isinstance(incoming_physics, Mapping):
+            incoming_physics = {}
         return {
             "gravity_declared": "gravity" in incoming_physics,
             "time_dilation_declared": "time_dilation" in incoming_physics,
@@ -178,24 +178,20 @@ class NohnCompatibilityBridge:
     # ------------------------------------------------------------
     def check_economic_standard(self, economy: Dict) -> bool:
         """
-        【全球经济统一标准 V2.1 - 海关校验】
-        功能：新世界接入前，核验其经济系统是否真正 1:1 锚定现实。
-        逻辑：与 audit_engine.SecondPerspectiveAuditor._audit_economic_law
-          及 constitution_rules.EconomicBaseline.compliant() 同源——
-          锚定 1:1、PoR、赎回权、无单边费、资产绑灵魂、预言机 ≥ 3。
+        【全球经济统一标准 - 海关校验】
+        核验锚定清结算配置，包括 1:1 锚定、PoR、赎回、费用规则、资产绑定和预言机来源。
         """
         return self.economic_baseline.compliant(economy)
 
     def economy_details(self, economy: Dict) -> Dict[str, Any]:
         """经济维度逐条报告（含预言机来源数）。"""
-        oracle_sources = _safe_get(economy, "oracle_sources", [])
         return {
             "real_peg_1to1": _safe_get(economy, "real_peg_1to1", None) is True,
             "proof_of_reserve": _safe_get(economy, "proof_of_reserve", None) is True,
             "redemption_right": _safe_get(economy, "redemption_right", None) is True,
             "unilateral_fee_forbidden": _safe_get(economy, "unilateral_fee", None) is False,
             "asset_bound_to_soul": _safe_get(economy, "asset_bound_to_soul", None) is True,
-            "oracle_sources": len(oracle_sources),
+            "oracle_sources": self.economic_baseline.oracle_source_count(economy),
             "oracle_min_sources": int(NOHN_LAW_AXIOMS["oracle_min_sources"]),
         }
 
@@ -211,65 +207,52 @@ class NohnCompatibilityBridge:
         return self.universal_vocabulary.translatable(semantics)
 
     def verify(self, world_config: Dict) -> Tuple[bool, Dict[str, bool]]:
-        """
-        五维逐项校验（与 ProtocolValidator.validate_dict 同口径）：
-        communication / physics / reality / identity / economy。
-        返回 (是否全通过, 逐维布尔)。
-        """
-        physics = world_config.get("physics", {})
-        results: Dict[str, bool] = {
-            "communication": self.check_communication(
-                world_config.get("semantics", {})),
-            "physics": self.physics_baseline.aligned(physics),
-            "reality": self.physics_baseline.is_real(physics),
-            "identity": self.identity_protocol.compatible(
-                world_config.get("identity", {})),
-            "economy": self.economic_baseline.compliant(
-                world_config.get("economy", {})),
-        }
+        """返回申请范围是否通过与逐维校验结果。"""
+        results = self.validate_dimensions(world_config)
         return (all(results.values()), results)
 
     # ------------------------------------------------------------
     # ⑥ 一站式海关：准入签章（v2.0 新增，fail-closed）
     # ------------------------------------------------------------
     def admit(self, world_config: Dict) -> Dict[str, Any]:
-        """
-        完整入境审查：五维校验 + R1–R5 细节 + 准入签章。
-
-        fail-closed 原则：任一维度未通过 → verdict = REJECTED，
-        附 fail 清单（failures）与逐条细节（details），供厂商针对性整改。
-        全通过 → verdict = ADMITTED，签发带时间戳的海关签章。
-        """
+        """报告申请范围、失败维度和带时间戳的准入结果。"""
+        scope = interoperability_scope(world_config)
         passed, dimensions = self.verify(world_config)
         failures = [k for k, ok in dimensions.items() if not ok]
         verdict = "ADMITTED" if passed else "REJECTED"
-        return {
-            "bridge_version": "2.0",
-            "verdict": verdict,
-            "admitted": passed,
-            "failures": failures,
-            "dimensions": dimensions,
-            "details": {
+        details: Dict[str, Any] = {}
+        if scope is not None:
+            physics = world_config.get("physics", {})
+            details = {
                 "communication": {
                     "uses_nohn_semantics": bool(_safe_get(
                         world_config.get("semantics", {}),
                         "uses_nohn_semantics", False)),
                 },
-                "physics": self.physics_details(
-                    world_config.get("physics", {})),
-                "reality": self.physics_baseline.reality_compliant(
-                    world_config.get("physics", {})),
+                "physics": self.physics_details(physics),
+                "reality": self.physics_baseline.reality_compliant(physics),
                 "identity": {
                     "soul_hash_sha256": bool(_safe_get(
                         world_config.get("identity", {}),
                         "soul_hash_sha256", False)),
                 },
-                "economy": self.economy_details(
-                    world_config.get("economy", {})),
-            },
+            }
+            if "economy" in dimensions:
+                details["economy"] = self.economy_details(world_config.get("economy", {}))
+            else:
+                details["economy"] = {"status": "NOT_REQUESTED"}
+        return {
+            "bridge_version": "2.0",
+            "verdict": verdict,
+            "admitted": passed,
+            "interoperability_scope": scope,
+            "failures": failures,
+            "dimensions": dimensions,
+            "details": details,
             "stamp": {
                 "issued_at": time.time(),
                 "algorithm": "compatibility_bridge.v2/fail-closed",
+                "interoperability_scope": scope,
             },
         }
 

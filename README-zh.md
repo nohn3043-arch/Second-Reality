@@ -32,6 +32,13 @@
   <li><strong>AR / 边缘接入</strong> —— 用于设备凭据登录、AOI 视口同步与跨数据中心迁移的 Edge SDK，另有漫游、账户抽象与密钥轮换模块。</li>
 </ul>
 
+<p><strong>跨世界互通的设计目标</strong></p>
+<ul>
+  <li><strong>数字身份通行。</strong> 用户用同一个数字身份进入已接入的虚拟世界，免去逐个注册账户。</li>
+  <li><strong>各世界资产统一管理。</strong> 用户可在一个界面查看和管理自己在曾到访世界中的资产。每项资产的归属由所在世界记录，相关操作按该世界的规则执行。</li>
+  <li><strong>Agent 双向流通。</strong> 各个平台和世界的原生 Agent 可在授权后进入其他接入世界，与当地用户和其他 Agent 互动，并执行目标世界允许的任务。</li>
+</ul>
+
 <div align="center">
   <img src="assets/overview.png" alt="Second Reality Distributed System 概览" width="100%" />
 </div>
@@ -268,15 +275,15 @@ STORAGE=postgres DATABASE_URL=postgresql://user:pass@db:5432/world python -m sys
 - 经济含周期性 UBI（每 10 tick）、财富税（每 30）、通胀（每 50）与财富硬顶规则；发行按账户记账，因此守恒恒等式可由第三方复算
 - `run_gui()` 用 pygame 渲染实时世界（暂停 / 调速 / 智能体检视）；`run_headless(n)` 运行 n 个 tick 并打印统计与 **7 维自评** —— 它不是宪法审计
 
-**审计演示世界** —— `--audit` 对仿真世界运行第二视角审计器。25 项中有 22 项通过；三项未通过按原样呈现而非打补丁：
+**审计演示世界**用 `--audit` 对仿真世界运行第二视角审计器。演示采用旧版完整准入配置，其中包括以下检查。
 
 | 维度 | 它在演示中为何失败 |
 |---|---|
 | 经济法（1:1 锚定） | 演示运行的是一个封闭虚拟经济：没有法币锚定、没有赎回通道、没有预言机。 |
-| 互操作（第九条） | 入驻门禁会复查经济，因此一个未锚定的世界在经济层即被隔离。 |
+| 互操作（第九条） | 演示的旧版配置会接受锚定清结算检查。申请基础互通的世界需声明 `interoperability_scope: basic`。 |
 | 身份法（证明） | 演示不铸造真实 Ed25519 密钥对（那在 `system/keys.py`），并拒绝把随机字节冒充公钥 —— 形式合规不是合规。 |
 
-让这三项通过意味着接入真实的 `system/` 经济与密钥栈，而不是放宽判定。
+完整准入须提供适用的经济与身份确权证明。
 
 **验证脚本**（当前全部通过）：
 
@@ -286,7 +293,7 @@ STORAGE=postgres DATABASE_URL=postgresql://user:pass@db:5432/world python -m sys
 | `tools/cluster_smoke.py` | 3 节点本地集群：心跳、epoch 广播、AOI 复制、HLC 收敛、迁移交接、分区降级与恢复 | 约 14 秒 |
 | `tools/edge_smoke.py` | 边缘设备：凭据登记、挑战登录、AOI 视口增量、最近数据中心路由、跨数据中心迁移、撤销 | <1 秒 |
 | `tools/wiring_smoke.py` | 账户抽象（会话密钥签发 → 挑战 → 执行 → 约束 → 撤销）、密钥轮换（退役可验证 / 撤销即失效）、身份根（Shamir 3-of-5 恢复）、灵魂漫游（签发 → 篡改拒绝 → 验证 → 映射） | 约 2 秒 |
-| `tools/reality_smoke.py` | 真实性基准 R1–R5（创世锁定 / 全域一致 / 因果闭合 / 公示即执行 / 反应表完备）、`reality` 入驻门禁、公投 fail-closed 行为、以及「变更唯一路径是分叉」（父世界不被改写、子世界同样锁定）—— 共 40 项检查 | <1 秒 |
+| `tools/reality_smoke.py` | 真实性基准 R1–R5、协议与兼容桥及审计的分范围准入校验、未达到门槛时拒绝公投变更、以分叉落实变更 | <1 秒 |
 | `tools/frames_smoke.py` | 原始框架（第负一章）：本章自审（M1 纪律）、熵种子并入承诺、R4 <strong>真实执行</strong>并附回归探针（证明旧的手写字面量现已失败）、分支树从账本独立重建、表征层隔离、公平形式不可变、守恒律（含对故意破损账本的检出），以及重启后分叉编号仍不撞号 —— 共 56 项检查 | <1 秒 |
 
 **想自己设计测试？** 见 **[VERIFICATION-zh.md](VERIFICATION-zh.md)** —— 面向独立团队的声明清单、接入接口与测试设计技法。
@@ -305,14 +312,16 @@ STORAGE=postgres DATABASE_URL=postgresql://user:pass@db:5432/world python -m sys
 
 ### A. 协议参与者（自托管，数据本地留存）
 
-运行一套符合四项标准的自研实现。入驻前先校验：
+自研实现须符合申请范围内的 Nohn 标准。将 `world_config.interoperability_scope` 设为 `basic`，即可申请支持身份复用、Agent 来访和授权资产管理的基础互通。基础准入校验通信、物理、真实性与身份。
 
 ```python
 from system.protocol import ProtocolValidator
-ok, failures = ProtocolValidator().validate(world_config)
-# ok=True  -> 加入 Nohn 网络
-# ok=False -> 隔离在失败层
+
+basic_config = dict(world_config, interoperability_scope="basic")
+ok, failures = ProtocolValidator().validate(basic_config)
 ```
+
+申请锚定清结算时，声明 `anchored_settlement` 并提交经济配置。未声明范围的旧配置按旧版完整口径校验经济维度。准入结果对应所申请的范围。开通现实货币业务的运营方须自行对接主管部门和相关金融机构，按实际业务与辖区落实适用手续。详见[全球经济统一标准](law/Global%20economic%20unified%20standard)。
 
 <strong>硬约束</strong>：原始数据（灵魂、资产、记忆、世界状态）永不离开数据中心。协议层仅交换可验证证明 —— 哈希、签名、Merkle 根、储备证明。
 
